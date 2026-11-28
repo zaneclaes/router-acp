@@ -2213,9 +2213,19 @@ async fn operate_once(
                 .as_ref()
                 .map(|artifact| &artifact.revision);
             let pinned_source = existing.reconciliation.source_revision.as_ref();
+            // The worker asked for a corrected brief; only that request may
+            // re-scope released work, and never onto another guide.
+            let rescoping_requested = existing.handoff.as_ref().is_some_and(|handoff| {
+                matches!(
+                    handoff.kind.as_str(),
+                    "ownership_requested" | "reassignment_required"
+                )
+            }) && work.external_id == existing.spec.external_id;
             if historical_custody {
-                if work != existing.spec || !existing.attempt.as_ref().is_some_and(|a| a.ended) {
-                    return Err("historical release custody requires the unchanged assignment and an ended attempt".into());
+                if (work != existing.spec && !rescoping_requested)
+                    || !existing.attempt.as_ref().is_some_and(|a| a.ended)
+                {
+                    return Err("historical release custody requires the unchanged assignment (or the corrected scope a reassignment request asked for) and an ended attempt".into());
                 }
                 let workspace = existing
                     .workspace

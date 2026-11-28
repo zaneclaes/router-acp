@@ -8382,6 +8382,47 @@ async fn historical_custody_moves_forward_rewinds_only_undeployed_and_releases_s
         .await
         .unwrap();
 
+    // A parked worker asks for a corrected brief on unchanged source: the
+    // request, not the released custody, decides the new scope.
+    set_custody(&answered, Some("reassignment_required"));
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        run.works
+            .get_mut(&spec.work_id)
+            .unwrap()
+            .reconciliation
+            .source_revision = Some(answered.clone());
+        Ok(())
+    })
+    .unwrap();
+    let rescope = |key: &str, work: WorkSpec| {
+        planner_workflow::operate(
+            &f.shared,
+            SID,
+            None,
+            Operation::Reconcile {
+                key: key.into(),
+                work,
+                source_revision: answered.clone(),
+                evidence: vec!["preserved-source.md".into()],
+            },
+        )
+    };
+    let mut moved_guide = spec.clone();
+    moved_guide.scope = "the parked remainder".into();
+    moved_guide.external_id = Some("Docs/Plans/OTHER.md".into());
+    assert!(rescope("moved-guide", moved_guide).await.is_err());
+    let mut corrected = spec.clone();
+    corrected.scope = "the parked remainder after staging passes".into();
+    rescope("corrected-scope", corrected.clone()).await.unwrap();
+    let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
+    assert_eq!(run.works[&spec.work_id].spec, corrected);
+    // Restore the original brief for the remaining custody cases.
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        run.works.get_mut(&spec.work_id).unwrap().spec = spec.clone();
+        Ok(())
+    })
+    .unwrap();
+
     // Rewinding past custody no round ever deployed is the worker's call.
     git(path, &["reset", "--hard", &base]);
     let rewound = commit("rewound onto green staging");
