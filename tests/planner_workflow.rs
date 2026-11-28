@@ -7996,8 +7996,11 @@ async fn historical_release_membership_allows_only_exact_ended_custody_reconcili
     );
     std::fs::remove_file(path.join("uncommitted.txt")).unwrap();
 
+    // A sibling of the preserved source drops it. The rounds deployed it, so
+    // the pushed tip may move forward from it but never rewind past it.
+    git(path, &["reset", "--hard", &released]);
     let changed_source = commit("different revision");
-    // Advance the real remote through a different checkout. The worktree's
+    // Move the real remote through a different checkout. The worktree's
     // tracking ref still shows the original push.
     git(
         &f.repo,
@@ -8005,12 +8008,13 @@ async fn historical_release_membership_allows_only_exact_ended_custody_reconcili
     );
     git(
         &f.repo,
-        &["push", "--quiet", "origin", &format!("FETCH_HEAD:{branch}")],
+        &["push", "--quiet", "origin", &format!("+FETCH_HEAD:{branch}")],
     );
     assert!(
         reconcile("changed-source", spec.clone(), changed_source.clone())
             .await
-            .is_err()
+            .unwrap_err()
+            .contains("cannot be rewound")
     );
     git(path, &["reset", "--hard", &source]);
     assert!(
@@ -8087,6 +8091,223 @@ async fn historical_release_membership_allows_only_exact_ended_custody_reconcili
         serde_json::to_vec(&resumed_run.releases).unwrap(),
         "resuming from the current source must leave every release receipt byte-for-byte unchanged"
     );
+}
+
+/// Chordzy 2026-11-28: five ended works could not be handed back. A worker's
+/// artifact built on its pin read as a competing claim, a branch that moved
+/// past recorded custody read as drift, a reassignment request answered with
+/// a new pushed source was refused, and a production-passed round held its
+/// continuing work frozen while its disposition waited on that same work.
+#[tokio::test]
+async fn historical_custody_moves_forward_rewinds_only_undeployed_and_releases_shipped_rounds() {
+    use router_acp::planner_release::{Checkpoint, Release, Stage};
+
+    let f = fixture(|_| {});
+    let spec = work("custody-forward");
+    admit(&f.shared, spec.clone());
+    let (attempt, workspace, _, _) = planner_workflow::begin_work(&f.shared, SID, &spec.work_id)
+        .await
+        .unwrap();
+    planner_workflow::attempt_ended(&f.shared, SID, &attempt, None, "interrupted".into(), false)
+        .unwrap();
+    let path = &workspace.path;
+    let branch = git(path, &["symbolic-ref", "HEAD"]);
+    let commit = |message: &str| {
+        git(
+            path,
+            &[
+                "-c",
+                "user.name=Planner Test",
+                "-c",
+                "user.email=planner-test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                message,
+            ],
+        );
+        current_revision(path)
+    };
+    let push = || {
+        git(
+            path,
+            &["push", "--quiet", "--force", "origin", &format!("HEAD:{branch}")],
+        );
+    };
+    let release = |stages: &[Stage], revision: &str| {
+        let works = BTreeMap::from([(spec.work_id.clone(), revision.to_owned())]);
+        Release {
+            candidate: revision.into(),
+            works: works.clone(),
+            checkpoints: stages
+                .iter()
+                .map(|stage| Checkpoint {
+                    stage: *stage,
+                    revision: revision.into(),
+                    works: works.clone(),
+                    replaces: None,
+                    evidence: BTreeMap::from([("fixture".into(), "release-receipt.md".into())]),
+                })
+                .collect(),
+            superseded_by: None,
+        }
+    };
+    let reconcile = |key: &str, source_revision: String| {
+        planner_workflow::operate(
+            &f.shared,
+            SID,
+            None,
+            Operation::Reconcile {
+                key: key.into(),
+                work: spec.clone(),
+                source_revision,
+                evidence: vec!["preserved-source.md".into()],
+            },
+        )
+    };
+    let base = current_revision(path);
+    let pinned = commit("pinned source");
+    let accepted = commit("accepted artifact on the pin");
+    let docs = commit("docs-only commit past the accepted artifact");
+    push();
+    let set_custody = |artifact_revision: &str, handoff: Option<&str>| {
+        planner_workflow::mutate(&f.shared, SID, |run| {
+            let work = run.works.get_mut(&spec.work_id).unwrap();
+            work.artifact = Some(artifact(artifact_revision));
+            work.reconciliation.source_revision = Some(pinned.clone());
+            work.reconciliation.required = true;
+            work.status = WorkStatus::Interrupted;
+            work.attempt.as_mut().unwrap().ended = true;
+            work.handoff = handoff.map(|kind| router_acp::delegate_hook::Handoff {
+                kind: kind.into(),
+                message: "the worker cannot continue on the recorded source".into(),
+            });
+            Ok(())
+        })
+        .unwrap();
+    };
+
+    // Abandoned rounds selected the pin; the worker's newer artifact and a
+    // later docs commit carry it, so the pushed tip moves custody forward.
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        run.releases.insert(
+            "abandoned".into(),
+            release(&[Stage::Selected, Stage::Abandoned], &pinned),
+        );
+        Ok(())
+    })
+    .unwrap();
+    set_custody(&accepted, Some("waiting"));
+    reconcile("forward", docs.clone()).await.unwrap();
+    let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
+    let work = &run.works[&spec.work_id];
+    assert_eq!(work.reconciliation.source_revision, Some(docs.clone()));
+    assert!(work.artifact.is_none(), "the moved tip needs fresh review");
+    assert!(work.reconciliation.released.is_empty());
+
+    // A reassignment request is answered by a new pushed source, never by
+    // re-dispatching the unchanged custody it refused.
+    set_custody(&docs, Some("reassignment_required"));
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        run.works.get_mut(&spec.work_id).unwrap().reconciliation.source_revision = Some(docs.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        reconcile("unchanged-reassignment", docs.clone())
+            .await
+            .unwrap_err()
+            .contains("reassignment")
+    );
+    let answered = commit("answers the reassignment request");
+    push();
+    reconcile("answered-reassignment", answered.clone()).await.unwrap();
+
+    // Rewinding past custody no round ever deployed is the worker's call.
+    git(path, &["reset", "--hard", &base]);
+    let rewound = commit("rewound onto green staging");
+    push();
+    set_custody(&accepted, Some("reassignment_required"));
+    reconcile("undeployed-rewind", rewound.clone()).await.unwrap();
+
+    // Once a round deployed it, the same rewind is refused.
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        run.releases.insert(
+            "deployed".into(),
+            release(
+                &[Stage::Selected, Stage::CandidatePassed, Stage::StagingDeployed, Stage::Failed],
+                &pinned,
+            ),
+        );
+        run.releases.get_mut("deployed").unwrap().superseded_by = Some("abandoned".into());
+        Ok(())
+    })
+    .unwrap();
+    set_custody(&accepted, Some("reassignment_required"));
+    assert!(
+        reconcile("deployed-rewind", rewound.clone())
+            .await
+            .unwrap_err()
+            .contains("cannot be rewound")
+    );
+
+    // A production-passed round shipped the accepted artifact. The work that
+    // continued past it reconciles forward, and the round can then be disposed.
+    git(path, &["reset", "--hard", &docs]);
+    let continued = commit("continued after production");
+    push();
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        run.releases.remove("deployed");
+        run.releases.insert(
+            "shipped".into(),
+            release(
+                &[
+                    Stage::Selected,
+                    Stage::CandidatePassed,
+                    Stage::StagingDeployed,
+                    Stage::StagingPassed,
+                    Stage::ProductionMerged,
+                    Stage::ProductionDeployed,
+                    Stage::ProductionPassed,
+                ],
+                &accepted,
+            ),
+        );
+        Ok(())
+    })
+    .unwrap();
+    set_custody(&accepted, Some("reassignment_required"));
+    let dispose = |run: &mut planner_workflow::PlannerRun| {
+        router_acp::planner_release::record(
+            run,
+            "shipped",
+            &Checkpoint {
+                stage: Stage::Disposed,
+                revision: accepted.clone(),
+                works: BTreeMap::new(),
+                replaces: None,
+                evidence: BTreeMap::from([(
+                    "disposition-commit".into(),
+                    "disposition.md".into(),
+                )]),
+            },
+        )
+    };
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        assert!(dispose(run).unwrap_err().contains("integration receipt"));
+        Ok(())
+    })
+    .unwrap();
+    reconcile("shipped-forward", continued.clone()).await.unwrap();
+    let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
+    assert_eq!(
+        run.works[&spec.work_id].reconciliation.released,
+        BTreeMap::from([("shipped".to_string(), accepted.clone())])
+    );
+    planner_workflow::mutate(&f.shared, SID, |run| dispose(run)).unwrap();
 }
 
 #[tokio::test]

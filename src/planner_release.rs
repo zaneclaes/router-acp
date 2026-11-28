@@ -362,11 +362,14 @@ fn record_with_carried(
         if checkpoint.stage == Stage::Disposed
             && release.works.iter().any(|(work_id, revision)| {
                 !run.works.get(work_id).is_some_and(|work| {
-                    work.status == WorkStatus::Integrated
+                    (work.status == WorkStatus::Integrated
                         && work
                             .integration
                             .as_ref()
-                            .is_some_and(|receipt| &receipt.revision == revision)
+                            .is_some_and(|receipt| &receipt.revision == revision))
+                        // The work continued past this shipped round; its
+                        // reconciled source carries the released revision.
+                        || work.reconciliation.released.get(id) == Some(revision)
                 })
             })
         {
