@@ -2289,7 +2289,10 @@ async fn operate_once(
                 }
             }
             // A new pushed source answers the request; unchanged custody does not.
-            let new_source = pinned_source != Some(&source_revision)
+            // Without recorded custody the stopped HEAD is the custody, so only a
+            // move away from a recorded revision counts as new source.
+            let new_source = (pinned_source.is_some() || artifact_revision.is_some())
+                && pinned_source != Some(&source_revision)
                 && artifact_revision != Some(&source_revision);
             if existing.handoff.as_ref().is_some_and(|handoff| {
                 matches!(
