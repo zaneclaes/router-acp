@@ -1738,7 +1738,10 @@ pub const ACTION_FIELDS: &[(&str, &str)] = &[
     ("reconcile", "key, work{}, source_revision, evidence[]"),
     ("retire", "key, work_id, reason, evidence{}"),
     ("artifact", "key, work_id, attempt_id, artifact{}"),
-    ("review", "key, work_id, revision, accepted, evidence[], corrections?"),
+    (
+        "review",
+        "key, work_id, revision, accepted, evidence[], corrections?",
+    ),
     ("finished", "key, work_id, attempt_id, receipt{}"),
     ("finalize", "key, work_id, receipt{}"),
     ("integrate", "key, work_id, receipt{}"),
@@ -2066,7 +2069,9 @@ async fn operate_once(
                 return Err("retire requires a reason and parent takeover evidence".into());
             }
             if work.attempt.as_ref().is_some_and(|a| !a.ended) {
-                return Err("retire requires the obsolete assignment's attempt to end first".into());
+                return Err(
+                    "retire requires the obsolete assignment's attempt to end first".into(),
+                );
             }
             if matches!(work.status, WorkStatus::Integrated | WorkStatus::Finished) {
                 return Err(format!(
@@ -2172,7 +2177,13 @@ async fn operate_once(
                         let deployed = release.checkpoints.iter().any(|checkpoint| {
                             (Stage::StagingDeployed..=Stage::Disposed).contains(&checkpoint.stage)
                         });
-                        (id.clone(), release.active(), release.stage(), deployed, revision.clone())
+                        (
+                            id.clone(),
+                            release.active(),
+                            release.stage(),
+                            deployed,
+                            revision.clone(),
+                        )
                     })
                 })
                 .collect();
@@ -2191,9 +2202,9 @@ async fn operate_once(
                         | WorkStatus::Integrated
                         | WorkStatus::Watching
                         | WorkStatus::Retired
-                ) || memberships.iter().any(|(_, active, stage, _, _)| {
-                    *active && *stage != Stage::ProductionPassed
-                }))
+                ) || memberships
+                    .iter()
+                    .any(|(_, active, stage, _, _)| *active && *stage != Stage::ProductionPassed))
             {
                 return Err("reconcile cannot rewrite finished work or a frozen release; use its owning repair".into());
             }
@@ -2265,12 +2276,10 @@ async fn operate_once(
                     );
                 }
                 if let Some(artifact) = older_artifact.filter(|_| deployed) {
-                    verify_source_revision(&path, artifact)
-                        .await
-                        .map_err(|_| {
-                            "historical release custody would drop the released artifact revision"
-                                .to_string()
-                        })?;
+                    verify_source_revision(&path, artifact).await.map_err(|_| {
+                        "historical release custody would drop the released artifact revision"
+                            .to_string()
+                    })?;
                 }
                 for revision in shipped.values() {
                     verify_source_revision(&path, revision).await.map_err(|_| {

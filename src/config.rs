@@ -3110,7 +3110,8 @@ agents:
     fn default_mode_is_auto_unless_explicitly_cleared() {
         let unset = Config::from_yaml("agents:\n- name: codex@one\n").unwrap();
         assert_eq!(unset.default_mode.as_deref(), Some("auto"));
-        let cleared = Config::from_yaml("default_mode: null\nagents:\n- name: codex@one\n").unwrap();
+        let cleared =
+            Config::from_yaml("default_mode: null\nagents:\n- name: codex@one\n").unwrap();
         assert_eq!(cleared.default_mode, None);
         let chat = Config::from_yaml("default_mode: chat\nagents:\n- name: codex@one\n").unwrap();
         assert_eq!(chat.default_mode.as_deref(), Some("chat"));
@@ -3122,9 +3123,12 @@ agents:
     fn codex_preset_states_where_codex_compacts() {
         let cfg = Config::from_yaml("agents:\n- name: codex@one\n").unwrap();
         assert_eq!(cfg.agents[0].compaction_percent, Some(92));
-        let own = Config::from_yaml("agents:\n- name: codex@one\n  compaction_percent: 88\n").unwrap();
+        let own =
+            Config::from_yaml("agents:\n- name: codex@one\n  compaction_percent: 88\n").unwrap();
         assert_eq!(own.agents[0].compaction_percent, Some(88));
-        assert!(Config::from_yaml("agents:\n- name: codex@one\n  compaction_percent: 101\n").is_err());
+        assert!(
+            Config::from_yaml("agents:\n- name: codex@one\n  compaction_percent: 101\n").is_err()
+        );
     }
 
     #[test]

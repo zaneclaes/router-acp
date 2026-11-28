@@ -400,15 +400,46 @@ fn v1_shapes_match_for_legacy_and_sharded_sessions() {
     assert!(shard.exists());
 
     // Reuse the state/CLI fixture: read real obligations without replacing an owner.
-    let selected = query(&sharded_config, &["planner-works", "--session", &parent,
-        "--min-revision", "1", "--work", "selected"]);
+    let selected = query(
+        &sharded_config,
+        &[
+            "planner-works",
+            "--session",
+            &parent,
+            "--min-revision",
+            "1",
+            "--work",
+            "selected",
+        ],
+    );
     assert_eq!(selected["data"]["session_id"], parent);
     assert_eq!(selected["data"]["run_revision"], 1);
-    assert_eq!(selected["data"]["selected_works"]["selected"]["artifact"]["integration_requirements"]["deployed-read"], "Read the deployed result");
-    assert!(selected["data"]["selected_works"].get("unselected").is_none());
+    assert_eq!(
+        selected["data"]["selected_works"]["selected"]["artifact"]["integration_requirements"]["deployed-read"],
+        "Read the deployed result"
+    );
+    assert!(
+        selected["data"]["selected_works"]
+            .get("unselected")
+            .is_none()
+    );
     for (revision, work) in [("2", "selected"), ("1", "absent")] {
-        assert!(!run(&sharded_config, &["planner-works", "--session", &parent,
-            "--min-revision", revision, "--work", work]).status.success());
+        assert!(
+            !run(
+                &sharded_config,
+                &[
+                    "planner-works",
+                    "--session",
+                    &parent,
+                    "--min-revision",
+                    revision,
+                    "--work",
+                    work
+                ]
+            )
+            .status
+            .success()
+        );
     }
 
     let range = [

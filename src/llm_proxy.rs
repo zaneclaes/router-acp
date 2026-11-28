@@ -439,7 +439,9 @@ impl LlmTurnGuard {
         match &self.lost {
             Some(lost) => {
                 lost.load(Ordering::Acquire)
-                    || self.last_response_status().is_some_and(|status| status >= 500)
+                    || self
+                        .last_response_status()
+                        .is_some_and(|status| status >= 500)
             }
             None => shared.pause.is_offline(),
         }

@@ -797,7 +797,11 @@ async fn serve_mcp_connection(shared: Arc<Shared>, stream: UnixStream) -> Result
         .get(token)
         .cloned()
         .ok_or("unknown delegate token")?;
-    shared.delegate_connected.lock().unwrap().insert(token.to_string());
+    shared
+        .delegate_connected
+        .lock()
+        .unwrap()
+        .insert(token.to_string());
     let router_sid = binding.router_sid;
     let delegation_enabled = binding.delegation_enabled;
     // A `router-worker` connection serves only the worker's own tools.
@@ -3184,7 +3188,8 @@ fn worker_server_entry(
 /// own MCP connection. Chordzy 2026-11-20: with slow starts allowed 300 s, a fixed 120 s grace
 /// ended 17 healthy workers that were still starting.
 fn worker_tools_grace(session_new_deadline_ms: u64) -> std::time::Duration {
-    std::time::Duration::from_millis(session_new_deadline_ms.max(120_000)) + std::time::Duration::from_secs(120)
+    std::time::Duration::from_millis(session_new_deadline_ms.max(120_000))
+        + std::time::Duration::from_secs(120)
 }
 
 /// Workers whose `router-worker` helper never connected: (router session, worker id, identity).
@@ -3222,7 +3227,11 @@ pub(crate) fn toolless_workers(
         })
         .filter_map(|(_, b)| {
             let w = b.worker.as_ref()?;
-            Some((b.router_sid.clone(), w.worker_id.clone(), w.planner.clone()?))
+            Some((
+                b.router_sid.clone(),
+                w.worker_id.clone(),
+                w.planner.clone()?,
+            ))
         })
         .collect()
 }
@@ -3976,9 +3985,15 @@ mod tests {
     fn a_worker_keeps_its_tools_grace_for_the_whole_start_deadline() {
         // The token is minted before session/new, so a worker still starting is never toolless.
         assert!(worker_tools_grace(300_000) > std::time::Duration::from_millis(300_000));
-        assert_eq!(worker_tools_grace(300_000), std::time::Duration::from_secs(420));
+        assert_eq!(
+            worker_tools_grace(300_000),
+            std::time::Duration::from_secs(420)
+        );
         // Never shorter than the original 120 s window plus the helper's connection.
-        assert_eq!(worker_tools_grace(30_000), std::time::Duration::from_secs(240));
+        assert_eq!(
+            worker_tools_grace(30_000),
+            std::time::Duration::from_secs(240)
+        );
     }
 
     #[test]

@@ -730,7 +730,11 @@ pub(crate) async fn ask(
 /// client such as Kory declines a blank *required* field, and the router read that
 /// decline as a cancel, which ended a login the browser had already completed.
 /// `None` only for a cancel or decline; an accepted blank is `Some("")`.
-async fn ask_code(shared: &Arc<Shared>, sid: &str, title: &str) -> Result<Option<String>, AcpError> {
+async fn ask_code(
+    shared: &Arc<Shared>,
+    sid: &str,
+    title: &str,
+) -> Result<Option<String>, AcpError> {
     let property = StringPropertySchema::new().title(title.to_string());
     let schema = ElicitationSchema::new().property("choice", property, false);
     let request = CreateElicitationRequest::new(
@@ -1630,7 +1634,8 @@ async fn finish_login(
                             continue;
                         }
                         if !valid_code(&code) {
-                            prompt = format!("That is not an authorization code. {CLAUDE_CODE_PROMPT}");
+                            prompt =
+                                format!("That is not an authorization code. {CLAUDE_CODE_PROMPT}");
                             continue;
                         }
                         flow.input

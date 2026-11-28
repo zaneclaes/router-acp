@@ -1063,7 +1063,10 @@ pub fn awaiting_reconciliation(run: &PlannerRun) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn recovery_prerequisite(run: &PlannerRun, work: &planner_workflow::Work) -> Option<String> {
+pub(crate) fn recovery_prerequisite(
+    run: &PlannerRun,
+    work: &planner_workflow::Work,
+) -> Option<String> {
     if work.reconciliation.required {
         return Some("parent reconciliation required: record current scope and preserved source with planner_workflow reconcile".into());
     }
@@ -1396,7 +1399,7 @@ fn inflight_wake(
 
 #[cfg(test)]
 mod transient_start_tests {
-    use super::{suspended_for_repeats, transient_start_failure, Resume};
+    use super::{Resume, suspended_for_repeats, transient_start_failure};
 
     #[test]
     fn provider_start_failures_never_count_toward_suspension() {
@@ -1406,16 +1409,22 @@ mod transient_start_tests {
         assert!(transient_start_failure(Some(
             "cannot start codex@d16a/gpt-6.2-sol: it failed its probe: target planner-1"
         )));
-        assert!(transient_start_failure(Some("downstream connection closed")));
+        assert!(transient_start_failure(Some(
+            "downstream connection closed"
+        )));
         // A work's own failure is evidence and still counts.
-        assert!(!transient_start_failure(Some("Development build 12501 failed: 1 failed attempt")));
+        assert!(!transient_start_failure(Some(
+            "Development build 12501 failed: 1 failed attempt"
+        )));
         assert!(!transient_start_failure(None));
     }
 
     #[test]
     fn only_a_repeat_suspension_is_lifted_not_a_recorded_prerequisite() {
         let repeats = Resume {
-            suspended: Some("3 consecutive unchanged failures; reconcile this work's evidence".into()),
+            suspended: Some(
+                "3 consecutive unchanged failures; reconcile this work's evidence".into(),
+            ),
             ..Default::default()
         };
         let prerequisite = Resume {

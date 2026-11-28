@@ -434,7 +434,10 @@ mod tests {
         };
         let s = PlannerStrategy::new(cfg, auto_cfg(), 0.1);
         let ctx = ctx_with_phase(PlannerPhase::Implementation, 0.5);
-        assert!(s.rank(&ctx, &pool()).is_err(), "an empty implementation pool routed elsewhere");
+        assert!(
+            s.rank(&ctx, &pool()).is_err(),
+            "an empty implementation pool routed elsewhere"
+        );
     }
 
     fn ctx_with_difficulty(difficulty: PlannerDifficulty) -> RouteContext {
