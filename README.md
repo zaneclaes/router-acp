@@ -1398,6 +1398,14 @@ included, and agy renews that copy itself. Google does not rotate the refresh
 token, so concurrent runtimes cannot invalidate each other. Antigravity
 reports no usage meter.
 
+On macOS agy keeps its sign-in in the login Keychain, which no other machine
+can read. The router runs an Antigravity login (only the login) with `HOME`
+set to an empty private directory, so `/usr/bin/security` finds no default
+keychain and agy writes its token file instead. That file is what the router
+publishes to the account directory, so a login made on a Mac also works on
+Linux machines that share the configuration. Sessions keep the real `HOME`,
+so the commands they run (git, gh) keep their own Keychain logins.
+
 For managed Claude accounts with the LLM proxy enabled, every proxied request
 reads the current canonical access token. Expiring tokens refresh through the
 same credential lock. A token that is still unexpired is sent when that refresh

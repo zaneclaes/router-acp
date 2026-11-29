@@ -561,6 +561,23 @@ pub(crate) async fn runtime(
 /// list replaces the preset's.
 pub(crate) const AGY_NO_UPDATE: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
 
+/// The `HOME` an Antigravity login runs with on macOS: an empty private
+/// directory inside the login's own `--gemini-dir`.
+///
+/// agy stores its sign-in in the login Keychain through `/usr/bin/security`
+/// (an absolute path, so no `PATH` shim like Claude's can stand in). With no
+/// `~/Library/Keychains` under `HOME`, `security` finds no default keychain,
+/// the write fails, and agy falls back to its file store,
+/// `antigravity-cli/antigravity-oauth-token`: the file this router publishes
+/// to the account directory, where every machine sharing the configuration
+/// (Linux included) reads it. Only the login runs here; sessions keep the
+/// real `HOME`, so the tools they run (git, gh) keep their Keychain logins.
+pub(crate) fn keychainless_home(login_dir: &Path) -> Result<PathBuf, String> {
+    let home = login_dir.join(".keychainless-home");
+    crate::local_state::private_dir(&home)?;
+    Ok(home)
+}
+
 /// agy has no directory variable; its state directory is the `--gemini-dir`
 /// flag. The router names that directory `ANTIGRAVITY_GEMINI_DIR` like every
 /// other provider's, and each agy spawn turns it into these arguments.
@@ -1929,6 +1946,28 @@ pub async fn repair_for_helper(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The lever the Antigravity login relies on: under this HOME, macOS
+    // `security` has no default keychain to write agy's sign-in into.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_antigravity_login_home_has_no_keychain() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = keychainless_home(dir.path()).unwrap();
+        assert!(home.starts_with(dir.path()));
+        assert_eq!(
+            std::fs::metadata(&home).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+        let out = std::process::Command::new("/usr/bin/security")
+            .arg("default-keychain")
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "a default keychain was found");
+    }
 
     #[tokio::test]
     async fn credential_repair_excludes_an_older_router_on_the_same_account() {

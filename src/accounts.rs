@@ -1509,6 +1509,10 @@ async fn run_login(
                     crate::credentials::AGY_NO_UPDATE.0,
                     crate::credentials::AGY_NO_UPDATE.1,
                 );
+                // The login writes the shared token file, never a Keychain
+                // item no other machine (or account) can read.
+                #[cfg(target_os = "macos")]
+                cmd.env("HOME", crate::credentials::keychainless_home(&dir)?);
             }
             _ => {}
         }
