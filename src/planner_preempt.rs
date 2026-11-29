@@ -190,6 +190,59 @@ async fn steer_with_background_policy(
     matches!(outcome.as_deref(), Some("injected" | "startedNewTurn"))
 }
 
+/// Whether a parent turn holds the session that an explicit `send-input --interrupt` may cancel when
+/// the adapter declines `_session/steering`: a router-owned turn, or the operator's `/implement`
+/// command turn. Chordzy 2026-11-29: the antigravity (`agy acp`) parent declines native steering;
+/// inside the `/implement` turn 15 interrupting steers were declined and none cancelled the turn
+/// (the fallback required a router-owned turn), so every interrupt waited for that turn to end.
+pub fn interruptible_turn(router_turn: bool, command_turn: bool) -> bool {
+    router_turn || command_turn
+}
+
+/// The parent's running turn, router-owned or `/implement`, is still in flight.
+fn parent_turn_in_flight(shared: &Shared, sid: &str) -> bool {
+    shared
+        .planner_runtime
+        .lock()
+        .unwrap()
+        .get(sid)
+        .is_some_and(|rt| interruptible_turn(rt.router_turn, rt.command_turn))
+}
+
+/// `send-input --interrupt` whose steering was declined: cancel the parent's running turn,
+/// including the operator's `/implement` turn that the sender explicitly chose to break into,
+/// and wait for it to end so the input is delivered as the next turn. `false` when it did not
+/// end in time (the input then stays queued and is retried).
+pub async fn cancel_for_interrupt(shared: &Shared, sid: &str) -> bool {
+    with_runtime(shared, sid, |rt| rt.preempted = true);
+    let pin = shared
+        .with_session(sid, |s| {
+            s.cancelled = true;
+            s.pin.clone()
+        })
+        .flatten();
+    if let Some(interrupt) = shared.background_interrupts.lock().unwrap().remove(sid) {
+        let _ = interrupt.send(crate::session::BackgroundInterrupt::Cancel);
+    }
+    if let Some(pin) = pin
+        && let Some(conn) = shared.target_conn(&pin.process_key)
+    {
+        let _ = conn.send_notification(CancelNotification::new(pin.downstream_sid.clone()));
+    }
+    tracing::warn!(
+        session = sid,
+        "interrupting input: steering declined; cancelled the parent's running turn, input runs next"
+    );
+    let started = std::time::Instant::now();
+    while parent_turn_in_flight(shared, sid) {
+        if started.elapsed() >= CANCEL_TIMEOUT {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    true
+}
+
 /// Cancel the router-owned turn for queued input and wait for it to end.
 /// `false` when it did not end in time (the input must then queue).
 pub async fn preempt(shared: &Shared, sid: &str) -> bool {
@@ -220,4 +273,18 @@ pub async fn preempt(shared: &Shared, sid: &str) -> bool {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::interruptible_turn;
+
+    #[test]
+    fn a_declined_interrupt_may_cancel_a_router_or_implement_turn_only() {
+        // Chordzy 2026-11-29: agy declines `_session/steering`; an interrupt inside the
+        // operator's `/implement` turn must still cancel it rather than wait in the queue.
+        assert!(interruptible_turn(true, false), "router-owned turn");
+        assert!(interruptible_turn(false, true), "the /implement command turn");
+        assert!(!interruptible_turn(false, false), "no parent turn in flight: deliver at the boundary");
+    }
 }

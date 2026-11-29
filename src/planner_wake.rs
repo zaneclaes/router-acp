@@ -574,7 +574,9 @@ fn steer_pending(shared: &Arc<Shared>, sid: &str, run: &planner_workflow::Planne
                     std::time::Instant::now(),
                 )
             })
-            && crate::planner_preempt::router_turn_in_flight(&shared, &sid)
+            && crate::planner_guard::with_runtime(&shared, &sid, |rt| {
+                crate::planner_preempt::interruptible_turn(rt.router_turn, rt.command_turn)
+            })
             && planner_workflow::load(&shared, &sid)
                 .ok()
                 .flatten()
@@ -604,7 +606,7 @@ fn steer_pending(shared: &Arc<Shared>, sid: &str, run: &planner_workflow::Planne
                 rt.turn_cancels
                     .insert(key.clone(), (std::time::Instant::now(), deliveries));
             });
-            let ended = crate::planner_preempt::preempt(&shared, &sid).await;
+            let ended = crate::planner_preempt::cancel_for_interrupt(&shared, &sid).await;
             shared.state.lock().unwrap().log(
                 &sid,
                 &crate::state::LogEntry {
