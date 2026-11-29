@@ -408,9 +408,24 @@ fn record_with_carried(
     if checkpoint.stage != Stage::Selected || checkpoint.works.is_empty() {
         return Err("a release starts with a nonempty, frozen selection".into());
     }
+    // A staging-passed release has left the staging lane; its production merge
+    // waits only on a failed production release. Repairing that failure must
+    // pass it, or neither release can advance.
+    let production_repair = checkpoint
+        .replaces
+        .as_ref()
+        .and_then(|previous| run.releases.get(previous))
+        .is_some_and(|replaced| {
+            replaced.stage() == Stage::Failed
+                && replaced
+                    .checkpoints
+                    .iter()
+                    .any(|prior| prior.stage == Stage::ProductionMerged)
+        });
     if run.releases.iter().any(|(other_id, release)| {
         release.active()
             && (release.stage() < Stage::ProductionMerged || release.stage() == Stage::Failed)
+            && !(production_repair && release.stage() == Stage::StagingPassed)
             && checkpoint.replaces.as_ref() != Some(other_id)
     }) {
         return Err("the staging lane already holds a candidate or unreconciled failure".into());
