@@ -414,11 +414,15 @@ pub struct ScoreTable {
 /// The provider files of `data/providers/`: each provider's default agent
 /// settings and the one definition of every model it supports, grouped by
 /// family (`models: { opus: [ { version: 5.5, id: claude-opus-5-5, … } ] }`).
-pub const BUILTIN_PROVIDERS: [(&str, &str); 4] = [
+pub const BUILTIN_PROVIDERS: [(&str, &str); 5] = [
     ("claude", include_str!("../data/providers/claude.yaml")),
     ("codex", include_str!("../data/providers/codex.yaml")),
     ("grok", include_str!("../data/providers/grok.yaml")),
     ("kimi", include_str!("../data/providers/kimi.yaml")),
+    (
+        "antigravity",
+        include_str!("../data/providers/antigravity.yaml"),
+    ),
 ];
 pub const QUALITY_MIN: f64 = 0.5;
 pub const QUALITY_MAX: f64 = 3.5;
@@ -751,7 +755,7 @@ mod tests {
     #[test]
     fn every_supported_model_has_an_exact_row() {
         let cfg = crate::config::Config::from_yaml(
-            "agents:\n- name: claude\n- name: codex\n- name: grok\n- name: kimi\n",
+            "agents:\n- name: claude\n- name: codex\n- name: grok\n- name: kimi\n- name: antigravity\n",
         )
         .unwrap();
         let table = ScoreTable::builtin();

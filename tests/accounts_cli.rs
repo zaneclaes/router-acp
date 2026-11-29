@@ -2033,7 +2033,7 @@ async fn mcp_scope_moves_keep_generated_server_definitions_and_credentials_intac
         .request("session/new", json!({"cwd":project,"mcpServers":[]}))
         .await;
     let sid = created["result"]["sessionId"].as_str().unwrap().to_string();
-    for choice in ["/login", "5", "1", "3", "2"] {
+    for choice in ["/login", "6", "1", "3", "2"] {
         client.prompt(&sid, choice).await;
     }
     assert!(

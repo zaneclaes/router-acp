@@ -265,9 +265,14 @@ pub async fn start_downstream(shared: &Arc<Shared>, key: &ProcessKey) -> Result<
             if crate::accounts::provider(agent) == Some("claude") {
                 mcp_startup_timeout_env(&mut acp_agent.env, shared.cfg.probe_timeout_ms);
             }
-            crate::credentials::runtime(agent, &mut acp_agent.env)
+            let runtime = crate::credentials::runtime(agent, &mut acp_agent.env)
                 .await
-                .map_err(|message| AcpError::internal_error().data(message))?
+                .map_err(|message| AcpError::internal_error().data(message))?;
+            if crate::accounts::provider(agent) == Some("antigravity") {
+                let args = crate::credentials::gemini_dir_args(&acp_agent.env);
+                acp_agent.args.extend(args);
+            }
+            runtime
         }
         None => None,
     };

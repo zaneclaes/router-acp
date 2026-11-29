@@ -272,7 +272,7 @@ fn entry_provider(entry: &Value) -> Option<&'static str> {
     }
     let name = entry.get("name").and_then(Value::as_str)?;
     let base = name.split('@').next()?;
-    ["claude", "codex", "grok", "kimi"]
+    ["claude", "codex", "grok", "kimi", "antigravity"]
         .into_iter()
         .find(|p| *p == base)
         .or_else(|| {
@@ -282,6 +282,7 @@ fn entry_provider(entry: &Value) -> Option<&'static str> {
                 "codex-acp" => Some("codex"),
                 "grok" => Some("grok"),
                 "kimi" => Some("kimi"),
+                "agy" => Some("antigravity"),
                 _ => None,
             }
         })

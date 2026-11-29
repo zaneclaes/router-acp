@@ -202,16 +202,12 @@ pub async fn refresh_before_selection(shared: &Arc<Shared>) {
             .or(observed);
         let result = match &runtime {
             Ok(_) => {
+                let probe = agent.auth_probe.clone().unwrap();
                 let env = env
                     .into_iter()
                     .map(|(name, value)| crate::config::EnvVarConfig { name, value })
                     .collect::<Vec<_>>();
-                run_probe_isolated(
-                    agent.auth_probe.as_ref().unwrap(),
-                    &env,
-                    crate::accounts::provider(&agent).is_some(),
-                )
-                .await
+                run_probe_isolated(&probe, &env, crate::accounts::provider(&agent).is_some()).await
             }
             Err(_) => AuthAvailability::Unknown,
         };
