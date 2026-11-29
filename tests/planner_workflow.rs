@@ -6771,11 +6771,13 @@ async fn a_production_repair_passes_a_staging_passed_release_waiting_behind_it()
         replaces: None,
         evidence: BTreeMap::from([(key.into(), "preserved-evidence.md".into())]),
     };
-    for id in ["work-2", "work-3"] {
+    // Each work finishes just before its release selects it: a finished head
+    // left out of a selection would trip the under-batching rule instead.
+    let finish = |run: &mut planner_workflow::PlannerRun, id: &str| {
         let mut work = run.works["work-1"].clone();
         work.spec.work_id = id.into();
         run.works.insert(id.into(), work);
-    }
+    };
     let mut production = checkpoint(Stage::Selected, "selection");
     production.works.insert("work-1".into(), revision.clone());
     planner_release::record(&mut run, "production", &production).unwrap();
@@ -6787,6 +6789,7 @@ async fn a_production_repair_passes_a_staging_passed_release_waiting_behind_it()
     ] {
         planner_release::record(&mut run, "production", &checkpoint(stage, key)).unwrap();
     }
+    finish(&mut run, "work-2");
     let mut staging = checkpoint(Stage::Selected, "selection");
     staging.works.insert("work-2".into(), revision.clone());
     planner_release::record(&mut run, "staging", &staging).unwrap();
@@ -6803,6 +6806,7 @@ async fn a_production_repair_passes_a_staging_passed_release_waiting_behind_it()
     )
     .unwrap();
 
+    finish(&mut run, "work-3");
     let mut repair = checkpoint(Stage::Selected, "selection");
     repair.works.insert("work-3".into(), revision.clone());
     repair.replaces = Some("production".into());
