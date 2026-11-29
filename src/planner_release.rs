@@ -34,7 +34,39 @@ pub struct Checkpoint {
     pub works: BTreeMap<String, String>,
     #[serde(default)]
     pub replaces: Option<String>,
+    #[serde(deserialize_with = "evidence_entries")]
     pub evidence: BTreeMap<String, String>,
+}
+
+/// Checkpoint evidence as a map, or as `[{"key": …, "value": …}]` entries normalized to that map (a key given
+/// twice is refused). Chordzy 2026-11-29: an antigravity (gemini-4-neon) parent cannot emit `:` inside an object key,
+/// so the host's `plan-complete:<work>` and `plan-proof:<work>:<key>` evidence was unsendable as a map.
+fn evidence_entries<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Entry {
+        key: String,
+        value: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Form {
+        Map(BTreeMap<String, String>),
+        Entries(Vec<Entry>),
+    }
+    match Form::deserialize(deserializer)? {
+        Form::Map(map) => Ok(map),
+        Form::Entries(entries) => {
+            let mut map = BTreeMap::new();
+            for entry in entries {
+                if map.contains_key(&entry.key) {
+                    return Err(serde::de::Error::custom(format!("evidence key `{}` is given twice", entry.key)));
+                }
+                map.insert(entry.key, entry.value);
+            }
+            Ok(map)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -616,4 +648,37 @@ pub fn status(run: &PlannerRun, work_id: Option<&str>) -> Value {
         "release_id":id,"stage":release.stage(),"candidate":release.candidate,
         "works":release.works,"latest":release.checkpoints.last(),"superseded_by":release.superseded_by
     })).collect::<Vec<_>>())
+}
+
+#[cfg(test)]
+mod evidence_form_tests {
+    use super::{Checkpoint, Stage};
+
+    #[test]
+    fn evidence_entries_bind_like_a_map_and_refuse_a_repeated_key() {
+        // Chordzy 2026-11-29: an antigravity parent cannot emit `:` in an object key.
+        let sha = "a".repeat(40);
+        let as_map: Checkpoint = serde_json::from_value(serde_json::json!({
+            "stage": "selected", "revision": sha,
+            "evidence": {"plan-complete:work": "guide@1", "selection": "rows"}
+        }))
+        .unwrap();
+        let as_entries: Checkpoint = serde_json::from_value(serde_json::json!({
+            "stage": "selected", "revision": sha,
+            "evidence": [{"key": "plan-complete:work", "value": "guide@1"}, {"key": "selection", "value": "rows"}]
+        }))
+        .unwrap();
+        assert_eq!(as_map, as_entries);
+        assert_eq!(as_entries.stage, Stage::Selected);
+        assert_eq!(as_entries.evidence["plan-complete:work"], "guide@1");
+        let repeated = serde_json::from_value::<Checkpoint>(serde_json::json!({
+            "stage": "selected", "revision": sha,
+            "evidence": [{"key": "selection", "value": "a"}, {"key": "selection", "value": "b"}]
+        }));
+        assert!(repeated.is_err(), "a repeated evidence key must not silently overwrite");
+        let malformed = serde_json::from_value::<Checkpoint>(serde_json::json!({
+            "stage": "selected", "revision": sha, "evidence": [{"key": "selection"}]
+        }));
+        assert!(malformed.is_err(), "an entry without a value is refused");
+    }
 }

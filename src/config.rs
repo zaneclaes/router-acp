@@ -2474,6 +2474,8 @@ impl Config {
         } else {
             std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
         });
+        // Two entries signed in as one provider login are one account.
+        crate::accounts::collapse_same_logins(&mut cfg);
         Ok(cfg)
     }
 

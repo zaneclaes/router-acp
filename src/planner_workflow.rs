@@ -1782,7 +1782,7 @@ pub fn tool_definition() -> Value {
         "inputSchema": { "type": "object", "properties": {
             "action": {"type":"string", "enum":["status","admit","reconcile","retire","artifact","review","finished","finalize","integrate","release","disposition","acknowledge-input","acknowledge-wake","hold","complete","record-continuation"]},
             "source_revision":{"type":"string", "description":"Full preserved source commit, already carried in the assigned worktree HEAD. Reconcile requires the complete current WorkSpec and parent evidence; it never expands operator authorization."},
-            "release_id":{"type":"string"}, "checkpoint":{"type":"object"},
+            "release_id":{"type":"string"}, "checkpoint":{"type":"object", "description":"Release checkpoint {stage, revision, works, replaces?, evidence}. evidence is a map of key to value, or a list of {\"key\",\"value\"} entries for a runtime that cannot put `:` inside an object key (e.g. `plan-complete:<work>`)."},
             "works_only":{"type":"boolean", "description":"Status: read paged work records without repeating run-wide histories. Follow next_offset until null; matched_works counts only visible matching works."},
             "plan_id":{"type":"string"}, "detail":{"type":"string"},
             "key":{"type":"string"}, "work":{"type":"object"}, "work_id":{"type":"string"}, "attempt_id":{"type":"string"},

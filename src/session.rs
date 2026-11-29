@@ -802,7 +802,10 @@ impl Shared {
             .iter()
             .map(|a| (a.name.clone(), a.budget_prompts_5h))
             .collect();
-        let headroom = HeadroomTracker::new(&cfg.headroom, budgets);
+        let mut headroom = HeadroomTracker::new(&cfg.headroom, budgets);
+        for agent in &cfg.agents {
+            headroom.set_login(&agent.name, crate::accounts::login_key(agent));
+        }
         let state = StateStore::try_load(&cfg.state_file, cfg.retention()).map_err(|e| {
             AcpError::internal_error().data(format!(
                 "cannot open durable router state at {}: {e}",
