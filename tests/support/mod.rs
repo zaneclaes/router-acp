@@ -34,6 +34,7 @@ pub fn router_command() -> std::process::Command {
         "GROK_AUTH_PROVIDER_COMMAND",
         "KIMI_SHARE_DIR",
         "KIMI_CODE_HOME",
+        "ANTIGRAVITY_GEMINI_DIR",
     ] {
         command.env_remove(name);
     }

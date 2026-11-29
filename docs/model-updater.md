@@ -2,7 +2,7 @@
 
 Every model router-acp supports is defined in exactly one place: its entry in
 its provider's file, **`data/providers/<name>.yaml`** (`claude`, `codex`,
-`grok`, `kimi`). That entry holds its id, version, pricing, cost rank, wire
+`grok`, `kimi`, `antigravity`). That entry holds its id, version, pricing, cost rank, wire
 capabilities, its own published benchmark evidence, and the quality computed
 from that evidence. The benchmark → quality procedure (`scoring`) and the
 cost-rank ladder (`cost`) live in **`data/classifier.yaml`**, beside the
@@ -146,6 +146,7 @@ Per-provider adapters declared as `discovery:` in each provider file:
 | codex | `snapshot` | no offline model list; ids come from its rollout config. |
 | grok | `command` (`grok models`) | real list, needs `grok login`. |
 | kimi | `command`, probe-only | `kimi-cli` writes the account's ids into its own config at login; there is no list subcommand. |
+| antigravity | `snapshot` | `agy models` lists effort-suffixed ids the ACP `model` option rejects; read the `model` config option of a live `agy acp` session. |
 
 "Configured" is the provider's live entries.
 

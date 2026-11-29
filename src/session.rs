@@ -2067,7 +2067,8 @@ pub(crate) async fn apply_native_effort(
     let option = options.iter().find(|o| {
         matches!(
             o.id.0.as_ref(),
-            "reasoning_effort" | "reasoningEffort" | "effort"
+            // `thought_level`: Antigravity CLI (`agy acp`).
+            "reasoning_effort" | "reasoningEffort" | "effort" | "thought_level"
         )
     });
     let value = option.and_then(|o| {

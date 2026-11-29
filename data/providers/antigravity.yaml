@@ -1,0 +1,146 @@
+# The antigravity provider: the defaults every `antigravity` agent inherits (an agent entry in a
+# router config states only what it changes: mappings merge, lists and scalars
+# replace) and the one definition of every Antigravity (Gemini) model the router supports.
+#
+# `cache_ratio` and `discovery` are not agent settings; the model updater reads
+# them (docs/model-updater.md). `cache_ratio` prices a cache rate a model leaves
+# unset, as a multiple of its input rate. `discovery` is how the live model list
+# is obtained; a model that vanishes from it is commented out for
+# `retire_grace_releases` releases before it is deleted.
+#
+# `models:` groups each family's versions. Each entry is one exact model, scored
+# only on its own evidence:
+#   * `version` (dotted, compared component by component: only the newest
+#     version of a family is chosen automatically unless `pinned_versions`
+#     names an older one) and `id`, the provider's API model id. Never an alias.
+#   * `display_name`, `cost_rank` (1 = cheapest/least scarce .. 5) and
+#     `pricing` (published USD per Mtok).
+#   * `evidence`: its own published results on the benchmarks classifier.yaml
+#     defines, each with its source. `quality` and `default_quality` are
+#     computed from it by scripts/update_models.py and nothing else; a model
+#     with no evidence is unscored and chosen only by an explicit pick.
+#   * `outranks` (models it must beat on every task class; `provider/id` for
+#     another provider) and `rank_exception` (why its cost_rank breaks price
+#     order).
+#   * Wire capabilities the per-request proxy needs: `context_window`,
+#     `max_output_tokens`, `adaptive_thinking`, `effort`, `system_turns`,
+#     `effort_levels` (only the levels the model really has, each sent under
+#     its own name; `effort_mapping` exists only to rename one), plus `coding_tier`/`coding_percentile`.
+provider: antigravity
+# Google's Antigravity CLI is itself an ACP agent (`agy acp`). It replaced
+# Gemini CLI, which stopped working on 2026-06-18. Each account's state lives
+# under the directory `--gemini-dir` names (there is no environment variable).
+command:
+  type: stdio
+  command: agy
+  args:
+  - acp
+  - --disable-telemetry
+model_selection:
+  type: config-option
+budget_prompts_5h: 400
+# No auth_probe: `agy models` cannot take `--gemini-dir`, so it would read the
+# wrong account. A signed-out account fails `session/new` with "Authentication
+# required", which the router already classifies as an auth failure.
+# No llm_proxy: agy speaks Google's own protocol, and its subscription
+# traffic must reach Google directly. Model and effort are chosen per turn over
+# ACP config options (`model`, `thought_level`).
+mode_map:
+  auto: auto
+  approve: default
+  chat: plan
+  preclass: plan
+lineage: google
+cache_ratio: { read: 0.05 }
+discovery:
+  retire_grace_releases: 1
+  method: snapshot
+  note: >-
+    `agy models` lists effort-suffixed ids (`gemini-4-neon-high`) that the
+    ACP `model` config option rejects; the option takes the base ids below.
+    Refresh by reading the `model` config option of a live `agy acp` session.
+models:
+  neon:
+  - version: 4
+    id: gemini-4-neon
+    display_name: Gemini 4 Neon
+    cost_rank: 4
+    pricing: { input_per_mtok: 3.0, output_per_mtok: 15.0, cache_read_per_mtok: 0.15 }
+    evidence:
+      - { benchmark: Vibe-Code-Bench-v1.1, result: 93.70, source: "https://www.vals.ai/benchmarks/vibe-code" }
+      - { benchmark: Terminal-Bench-4.0, result: 61.62, source: "https://www.vals.ai/benchmarks/terminal-bench-4" }
+      - { benchmark: Terminal-Bench-Science-0.1, result: 62.86, source: "https://www.vals.ai/benchmarks/terminal-bench-science" }
+    coding_tier: high
+    coding_percentile: 0.90
+    context_window: 1048576
+    max_output_tokens: 65536
+    effort_levels: [low, medium, high, xhigh]
+    default_quality: 3.13
+    quality: { UiTweak: 3.13, BugFix: 3.13, Feature: 3.13, Refactor: 3.13, Algorithms: 3.13, Architecture: 3.13, Research: 3.13, Writing: 3.13, Ops: 3.13, CodingGeneral: 3.13 }
+  carbon:
+  - version: 4
+    id: gemini-4-carbon
+    display_name: Gemini 4 Carbon
+    cost_rank: 5
+    # List price from 2026-12-01; $2/$10 was introductory through 2026-11-30.
+    pricing: { input_per_mtok: 4.0, output_per_mtok: 20.0, cache_read_per_mtok: 0.2 }
+    evidence:
+      - { benchmark: Vibe-Code-Bench-v1.1, result: 89.06, source: "https://www.vals.ai/benchmarks/vibe-code" }
+      - { benchmark: Terminal-Bench-4.0, result: 63.13, source: "https://www.vals.ai/benchmarks/terminal-bench-4" }
+    coding_tier: high
+    coding_percentile: 0.90
+    context_window: 1048576
+    max_output_tokens: 65536
+    effort_levels: [low, medium, high]
+    default_quality: 2.76
+    quality: { UiTweak: 2.76, BugFix: 2.76, Feature: 2.76, Refactor: 2.76, Algorithms: 2.76, Architecture: 2.76, Research: 2.76, Writing: 2.76, Ops: 2.76, CodingGeneral: 2.76 }
+  argon:
+  - version: 4
+    id: gemini-4-argon
+    display_name: Gemini 4 Argon
+    cost_rank: 5
+    pricing: { input_per_mtok: 4.0, output_per_mtok: 20.0, cache_read_per_mtok: 0.2 }
+    evidence:
+      - { benchmark: Vibe-Code-Bench-v1.1, result: 91.91, source: "https://www.vals.ai/benchmarks/vibe-code" }
+      - { benchmark: Terminal-Bench-4.0, result: 57.58, source: "https://www.vals.ai/benchmarks/terminal-bench-4" }
+      - { benchmark: Terminal-Bench-Science-0.1, result: 44.29, source: "https://www.vals.ai/benchmarks/terminal-bench-science" }
+    coding_tier: high
+    coding_percentile: 0.88
+    context_window: 1048576
+    max_output_tokens: 65536
+    effort_levels: [low, medium, high]
+    default_quality: 2.79
+    quality: { UiTweak: 2.79, BugFix: 2.79, Feature: 2.79, Refactor: 2.79, Algorithms: 2.79, Architecture: 2.79, Research: 2.79, Writing: 2.79, Ops: 2.79, CodingGeneral: 2.79 }
+  hydrogen:
+  - version: 4
+    id: gemini-4-hydrogen
+    display_name: Gemini 4 Hydrogen
+    cost_rank: 2
+    pricing: { input_per_mtok: 1.5, output_per_mtok: 7.5, cache_read_per_mtok: 0.075 }
+    evidence:
+      - { benchmark: Vibe-Code-Bench-v1.1, result: 87.78, source: "https://www.vals.ai/benchmarks/vibe-code" }
+      - { benchmark: Terminal-Bench-4.0, result: 54.04, source: "https://www.vals.ai/benchmarks/terminal-bench-4" }
+    coding_tier: high
+    coding_percentile: 0.85
+    context_window: 1048576
+    max_output_tokens: 65536
+    effort_levels: [low, medium, high, xhigh]
+    default_quality: 2.50
+    quality: { UiTweak: 2.50, BugFix: 2.50, Feature: 2.50, Refactor: 2.50, Algorithms: 2.50, Architecture: 2.50, Research: 2.50, Writing: 2.50, Ops: 2.50, CodingGeneral: 2.50 }
+  flash:
+  - version: 3.8
+    id: gemini-3.8-flash
+    display_name: Gemini 3.8 Flash
+    cost_rank: 1
+    pricing: { input_per_mtok: 0.75, output_per_mtok: 3.75, cache_read_per_mtok: 0.075 }
+    evidence:
+      - { benchmark: Vibe-Code-Bench-v1.1, result: 78.65, source: "https://www.vals.ai/benchmarks/vibe-code" }
+      - { benchmark: Terminal-Bench-4.0, result: 19.70, source: "https://www.vals.ai/benchmarks/terminal-bench-4" }
+      - { benchmark: Terminal-Bench-Science-0.1, result: 8.57, source: "https://www.vals.ai/benchmarks/terminal-bench-science" }
+    coding_tier: medium
+    coding_percentile: 0.60
+    context_window: 1048576
+    max_output_tokens: 65536
+    effort_levels: [low, medium, high]
+    default_quality: 1.28
+    quality: { UiTweak: 1.28, BugFix: 1.28, Feature: 1.28, Refactor: 1.28, Algorithms: 1.28, Architecture: 1.28, Research: 1.28, Writing: 1.28, Ops: 1.28, CodingGeneral: 1.28 }

@@ -40,7 +40,7 @@ This repo:
 
 ## How it fits together
 
-`router-acp` is a single ACP-compatible agent process — an ACP session router over `(agent, model)` **candidates**, with bounded in-session delegation. Your ACP client connects to it as if it were any coding agent; downstream, the router holds connections open to one or more seat-authenticated ACP adapters: [`@agentclientprotocol/claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp), [`@agentclientprotocol/codex-acp`](https://github.com/agentclientprotocol/codex-acp), xAI's own CLI [`@xai-official/grok`](https://www.npmjs.com/package/@xai-official/grok) (it speaks ACP natively via `grok agent stdio` — no separate adapter needed; Grok's `_x.ai/ask_user_question` is translated to ACP `elicitation/create` when the client advertises form elicitation, and Grok's `terminal/create` with `/bin/bash -lc '…'` stuffed into `command` is split into executable + args before the client `spawn()`s it), and Moonshot's [`kimi-cli`](https://github.com/MoonshotAI/kimi-cli) (likewise native via `kimi acp`):
+`router-acp` is a single ACP-compatible agent process — an ACP session router over `(agent, model)` **candidates**, with bounded in-session delegation. Your ACP client connects to it as if it were any coding agent; downstream, the router holds connections open to one or more seat-authenticated ACP adapters: [`@agentclientprotocol/claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp), [`@agentclientprotocol/codex-acp`](https://github.com/agentclientprotocol/codex-acp), xAI's own CLI [`@xai-official/grok`](https://www.npmjs.com/package/@xai-official/grok) (it speaks ACP natively via `grok agent stdio` — no separate adapter needed; Grok's `_x.ai/ask_user_question` is translated to ACP `elicitation/create` when the client advertises form elicitation, and Grok's `terminal/create` with `/bin/bash -lc '…'` stuffed into `command` is split into executable + args before the client `spawn()`s it), Moonshot's [`kimi-cli`](https://github.com/MoonshotAI/kimi-cli) (likewise native via `kimi acp`), and Google's Antigravity CLI `agy` (native via `agy acp`):
 
 ```
 goose / Zed ──ACP──▶ router-acp ──ACP──▶ claude-agent-acp     (claude/sonnet, claude/opus)
@@ -49,7 +49,9 @@ goose / Zed ──ACP──▶ router-acp ──ACP──▶ claude-agent-acp   
                           │
                           ├──────ACP──▶ grok agent stdio      (grok/grok-4.7 or grok-4.6)
                           │
-                          └──────ACP──▶ kimi acp              (kimi/kimi-k2)
+                          ├──────ACP──▶ kimi acp              (kimi/kimi-k2)
+                          │
+                          └──────ACP──▶ agy acp               (antigravity/gemini-4-neon)
 ```
 
 Every new conversation is pinned to the best **candidate** — an `(agent, model)` pair like `claude/sonnet`. Candidates don't have to span providers (one adapter exposing several models yields several candidates), and a single-candidate config is a valid passthrough, with routing and delegation simply inert.
@@ -281,7 +283,8 @@ Manage logins
 2. codex (2 accounts)
 3. grok (0 accounts)
 4. kimi (0 accounts)
-5. MCP accounts
+5. antigravity (0 accounts)
+6. MCP accounts
 ```
 
 Choose a provider, then an existing account or **Add Account**. An account shows its scope and status, **Re-login**, **Delete account**, **Set priority** (its position in the provider's drain order), **Reserve Capacity (System)**, **Reserve Capacity (Project)** and **Change account scope**.
@@ -332,7 +335,7 @@ Accounts use lower `priority` numbers first. For example, `priority: 0`, `priori
 
 `reserve_capacity: {weekly: 10, session: 20}` keeps the last 10% weekly and 20% session capacity unused. The router switches at 90% weekly or 80% session usage. Each account keeps independent authentication, quota caches and reserves.
 
-Every seat is an account named `<agent>@<id>`, with a directory `~/.config/router-acp/accounts/<agent>@<id>`. That directory holds its portable login and account identity. Usage snapshots, measured capacity, credential-repair records and locks live in the machine's local state directory. Hosts read the cache only through `account-status`. Skills, plugins and settings stay computer-wide. Every account's adapters read them from the CLI's own directory (`~/.claude`, `~/.codex`, `~/.grok` or `~/.kimi`), so switching accounts never changes them. A reference written without the account, such as `claude/opus[1m]` in a routing directive or a delegate hint, names that agent's account seats. Auto routing and a `best-quality` route let account priority decide among them. A `first-match` route spreads equal seats in that glob across processes.
+Every seat is an account named `<agent>@<id>`, with a directory `~/.config/router-acp/accounts/<agent>@<id>`. That directory holds its portable login and account identity. Usage snapshots, measured capacity, credential-repair records and locks live in the machine's local state directory. Hosts read the cache only through `account-status`. Skills, plugins and settings stay computer-wide. Every account's adapters read them from the CLI's own directory (`~/.claude`, `~/.codex`, `~/.grok`, `~/.kimi` or `~/.gemini`), so switching accounts never changes them. Antigravity has no directory variable: the router names an account's directory `ANTIGRAVITY_GEMINI_DIR` and passes it to every `agy` process as `--gemini-dir`. A reference written without the account, such as `claude/opus[1m]` in a routing directive or a delegate hint, names that agent's account seats. Auto routing and a `best-quality` route let account priority decide among them. A `first-match` route spreads equal seats in that glob across processes.
 
 A seat configured with no directory of its own still shares its CLI's directory. The router's next start makes it an account once. It copies the login into the new directory (readable only by you), so the native CLI stays signed in, and renames the seat's exact references in the configuration. From then on each side refreshes its own copy. A provider that rotates refresh tokens may later ask one of them to sign in again. A seat that already names a directory, such as an added account or a mounted volume, stays where it is. A seat configured with a directory outside the accounts folder keeps using that directory for its configuration too.
 
@@ -509,6 +512,8 @@ The explicit upstream must match the adapter's authentication mode:
 | grok, browser login | `GROK_CLI_CHAT_PROXY_BASE_URL` | `https://cli-chat-proxy.grok.com/v1` | OpenAI Chat |
 | grok, API key/custom catalog | `GROK_MODELS_BASE_URL` | `https://api.x.ai/v1` (or custom) | OpenAI Chat |
 | kimi, browser login | `KIMI_BASE_URL` | `https://api.kimi.com/coding/v1` | OpenAI Chat |
+
+Antigravity (`agy`) has no proxy entry: its subscription traffic goes to Google directly.
 
 This routes among models accepted by the same adapter/upstream/auth seat; it does not translate wire formats or credentials across providers. Future agents only need a base-URL environment variable, an explicit upstream, and either the `anthropic` or `openai` wire setting.
 
@@ -966,7 +971,7 @@ router-acp mcp-status             # every server in this project's .mcp.json, an
 ```
 
 After that, every session the router opens, for every agent family (Claude,
-Codex, Grok, Kimi), in parent sessions, model switches, delegates and planner
+Codex, Grok, Kimi, Antigravity), in parent sessions, model switches, delegates and planner
 workers, receives each signed-in server in ACP `session/new` `mcpServers`.
 Codex and Grok never read `.mcp.json` on their own, so this is the only way
 they get these servers. Claude seats used to load the project entry and then
@@ -1171,7 +1176,7 @@ OAuth error codes only.
 
 ## Configuration reference
 
-See [`examples/router-full.yaml`](examples/router-full.yaml) for a complete annotated example, or [`examples/router-preferred.yaml`](examples/router-preferred.yaml) for a real four-agent (Claude/Codex/Grok/Kimi) starting config.
+See [`examples/router-full.yaml`](examples/router-full.yaml) for a complete annotated example, or [`examples/router-preferred.yaml`](examples/router-preferred.yaml) for a real four-agent (Claude/Codex/Grok/Kimi) starting config; `- name: antigravity` adds Antigravity from its preset.
 
 > **Migration note.** The `orchestration:` block was removed. A config that still has one fails to load with: "`orchestration` was removed: auto-orchestration is superseded by the `planner` router (`router: planner`, ROUTERS.md). Delete the `orchestration:` block." Delete the block; for plan-then-implement routing use [`router: planner`](ROUTERS.md#planner--two-phase-routing-plan--implement).
 
@@ -1309,7 +1314,7 @@ rejections still cordon the model.
 ### Agents & models
 
 **Providers and models.** `data/providers/<name>.yaml` defines each provider router-acp supports
-(`claude`, `codex`, `grok`, `kimi`): its default agent settings (command, model selection, usage source,
+(`claude`, `codex`, `grok`, `kimi`, `antigravity`): its default agent settings (command, model selection, usage source,
 LLM-proxy upstream, mode map, auth probe, lineage, budget) and every model it supports, grouped by family
 and listed by version. Each model is its exact provider API id (never an alias) with its display name,
 cost rank, pricing, wire capabilities, its own published benchmark evidence and the quality computed from
@@ -1377,10 +1382,17 @@ Pre-classifier sessions are intentionally different: an adapter that advertises 
 ## First-run authentication
 
 `src/credentials.rs` is the canonical credential authority for Claude, Codex,
-Grok, and Kimi. It owns login, refresh, repair, removal, generation, and
+Grok, Kimi, and Antigravity. It owns login, refresh, repair, removal, generation, and
 per-credential OS locking. The lock covers only login, automatic repair, and
 removal. It never covers a session or model turn. Adapter runtime stores are
 private and access-only.
+
+Antigravity is the exception to access-only. The router never refreshes its
+login, because Google's token endpoint needs agy's own client secret. Each
+runtime instead gets a private copy of the whole token file, refresh token
+included, and agy renews that copy itself. Google does not rotate the refresh
+token, so concurrent runtimes cannot invalidate each other. Antigravity
+reports no usage meter.
 
 For managed Claude accounts with the LLM proxy enabled, every proxied request
 reads the current canonical access token. Expiring tokens refresh through the
@@ -1528,6 +1540,7 @@ Automated protocol tests cover a scripted mock downstream (see [Development](#de
 | goose / Zed | codex-acp | Use `spawn-config` with `CODEX_CONFIG` per model. |
 | goose / Zed | grok (`@xai-official/grok`) | Native ACP: `command: grok`, `args: ["agent"]`, `spawn-config` template `["--model", "${model_id}", "stdio"]`. Auth via `grok login`; confirm ids with `grok models`. |
 | goose / Zed | kimi (Moonshot `kimi-cli`) | Native ACP: `command: kimi`, no base args, `spawn-config` template `["--model", "${model_id}", "acp"]` (`--model` is a global flag, so it precedes `acp`). Auth via `kimi login` (browser OAuth, auto-configures model ids). |
+| goose / Zed | antigravity (Google `agy`) | Native ACP: `command: agy`, args `["acp", "--disable-telemetry"]`, `config-option` model and `thought_level` effort. The router appends `--gemini-dir <dir>` and sets `AGY_CLI_DISABLE_AUTO_UPDATE=1`. Auth via `agy acp --login` (Google URL, then paste the code or landing URL). |
 | any | mixed Claude + Codex, auth-pending at startup | Authenticate via the namespaced method ids. |
 | any | single-candidate config | Passthrough; startup logs "routing and delegation are inert". |
 

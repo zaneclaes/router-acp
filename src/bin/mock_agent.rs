@@ -18,6 +18,8 @@
 //! - `MOCK_EXIT_AFTER_TOOLS=1`: exits after tool directives, without message text
 //! - `MOCK_EXIT_AFTER_OUTPUT=1`: exits after tools and a partial message
 //! - `MOCK_CAPS_IMAGE=1`: advertise the image prompt capability
+//! - `MOCK_EFFORT_OPTION=<id>`: with `MOCK_NATIVE_EFFORTS`, name the native effort
+//!   option `<id>` instead of `reasoning_effort` (Antigravity's is `thought_level`)
 //! - `MOCK_LOG`: append JSONL events (initialize/authenticate/new/
 //!   set_config/prompt/cancel) for test assertions
 //! - `MOCK_MCP_HTTP=1`: advertise HTTP MCP support; `session_new` events log
@@ -140,6 +142,9 @@ struct Mock {
     fail_new_after: Option<u32>,
     ignore_set_config: bool,
     native_efforts: bool,
+    /// `MOCK_EFFORT_OPTION`: the native effort option's id (default
+    /// `reasoning_effort`; Antigravity's is `thought_level`).
+    effort_option: String,
     exit_after_init: bool,
     exit_on_prompt: bool,
     /// When set, prompts fail with this error message (data field).
@@ -182,6 +187,8 @@ impl Mock {
                 .and_then(|v| v.parse().ok()),
             ignore_set_config: std::env::var("MOCK_IGNORE_SET_CONFIG").is_ok(),
             native_efforts: std::env::var("MOCK_NATIVE_EFFORTS").is_ok(),
+            effort_option: std::env::var("MOCK_EFFORT_OPTION")
+                .unwrap_or_else(|_| "reasoning_effort".into()),
             exit_after_init: std::env::var("MOCK_EXIT_AFTER_INIT").is_ok(),
             exit_on_prompt: std::env::var("MOCK_EXIT_ON_PROMPT").is_ok(),
             fail_prompt_msg: std::env::var("MOCK_FAIL_PROMPT_MSG").ok(),
@@ -236,7 +243,7 @@ impl Mock {
         let mut options = vec![self.model_option(model)];
         if self.native_efforts {
             options.push(SessionConfigOption::select(
-                "reasoning_effort",
+                self.effort_option.clone(),
                 "Reasoning effort",
                 effort.to_string(),
                 ["low", "medium", "high", "xhigh", "max"]
@@ -1450,7 +1457,7 @@ async fn main() {
                         "configId": req.config_id.0.to_string(),
                         "value": value,
                     }));
-                    if req.config_id.0.as_ref() == "reasoning_effort" && mock.native_efforts {
+                    if req.config_id.0.as_ref() == mock.effort_option && mock.native_efforts {
                         if !["low", "medium", "high", "xhigh", "max"].contains(&value.as_str()) {
                             return responder.respond_with_error(
                                 AcpError::invalid_params().data("unknown effort"),

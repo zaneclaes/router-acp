@@ -483,6 +483,7 @@ mod tests {
         assert_eq!(family("grok@3d9b"), Family::SlashCommand);
         assert_eq!(family("codex@d16a"), Family::ControlRequest);
         assert_eq!(family("kimi@1"), Family::None);
+        assert_eq!(family("antigravity@1"), Family::None);
         assert_eq!(kickoff_text("x", Family::SlashCommand), "/goal x");
         assert!(kickoff_text("x", Family::None).contains("GOAL: MET"));
     }

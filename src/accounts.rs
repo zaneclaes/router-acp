@@ -23,7 +23,7 @@ use crate::config::{AgentConfig, Config, EnvVarConfig, UsageSourceConfig};
 use crate::session::{CandidateRuntime, CandidateStatus, Shared, TargetRuntime};
 use crate::strategies::CandidateView;
 
-const PROVIDERS: [&str; 4] = ["claude", "codex", "grok", "kimi"];
+const PROVIDERS: [&str; 5] = ["claude", "codex", "grok", "kimi", "antigravity"];
 pub fn advertise(shared: &Arc<Shared>, sid: &str) {
     if let Some(cx) = shared.upstream() {
         let commands = vec![
@@ -83,6 +83,7 @@ pub fn provider(agent: &AgentConfig) -> Option<&'static str> {
                     "codex-acp" => Some("codex"),
                     "grok" => Some("grok"),
                     "kimi" => Some("kimi"),
+                    "agy" => Some("antigravity"),
                     _ => None,
                 },
             ),
@@ -165,6 +166,15 @@ pub fn identity(agent: &AgentConfig) -> (String, Option<String>) {
                 agent.account_plan.clone(),
             )
         }
+        Some("antigravity") => (
+            read_json(&dir.join("antigravity-cli/antigravity-oauth-token"))
+                .as_ref()
+                .and_then(|v| v.get("id_token_email"))
+                .and_then(Value::as_str)
+                .unwrap_or(&fallback)
+                .to_string(),
+            agent.account_plan.clone(),
+        ),
         _ => (fallback, agent.account_plan.clone()),
     }
 }
@@ -879,7 +889,7 @@ async fn handle(shared: &Arc<Shared>, sid: &str, command: &str) -> Result<(), Ac
             .get(sid)
             .cloned()
             .ok_or_else(|| AcpError::invalid_params().data("No login awaiting a code"))?;
-        if !valid_code(code) {
+        if !valid_code(code, flow.provider) {
             return Err(AcpError::invalid_params().data("Invalid authorization code"));
         }
         flow.input
@@ -1140,6 +1150,19 @@ async fn handle(shared: &Arc<Shared>, sid: &str, command: &str) -> Result<(), Ac
 
 const CLAUDE_CODE_PROMPT: &str = "Paste the Claude authorization code, or press Enter if the browser \
      showed no code (\"return to the CLI\"); sign-in is then checked again.";
+/// Hosts match `Paste the <Provider> authorization code`, so this keeps
+/// Claude's wording. agy also accepts the full URL of the page the browser
+/// lands on (`valid_code`); a blank answer is never sent to it.
+const ANTIGRAVITY_CODE_PROMPT: &str = "Paste the Antigravity authorization code, or press Enter if the \
+     browser showed no code (\"return to the CLI\"); sign-in is then checked again.";
+
+fn code_prompt(p: &str) -> &'static str {
+    if p == "antigravity" {
+        ANTIGRAVITY_CODE_PROMPT
+    } else {
+        CLAUDE_CODE_PROMPT
+    }
+}
 /// How long a blank answer waits for the CLI to report the sign-in it received from the browser.
 const BLANK_CODE_SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -1150,7 +1173,12 @@ fn login_done(flow: &LoginFlow) -> bool {
     )
 }
 
-fn valid_code(code: &str) -> bool {
+fn valid_code(code: &str, p: &str) -> bool {
+    // Google's codes contain `/` (`4/0A…`), and agy also takes the whole URL
+    // of the page the browser lands on.
+    if p == "antigravity" {
+        return (4..=4096).contains(&code.len()) && code.bytes().all(|c| c.is_ascii_graphic());
+    }
     (4..=256).contains(&code.len())
         && code
             .bytes()
@@ -1229,13 +1257,17 @@ pub(crate) const AUTH_ENV: [&str; 6] = [
 ];
 
 /// Variables that point an adapter at a provider credential store.
-pub(crate) const PROVIDER_DIRECTORY_ENV: [&str; 6] = [
+/// `ANTIGRAVITY_GEMINI_DIR` is the router's own name: `agy` has no directory
+/// variable, so every spawn passes it as `--gemini-dir` instead
+/// (`credentials::gemini_dir_args`).
+pub(crate) const PROVIDER_DIRECTORY_ENV: [&str; 7] = [
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "GROK_HOME",
     "GROK_AUTH_PROVIDER_COMMAND",
     "KIMI_SHARE_DIR",
     "KIMI_CODE_HOME",
+    "ANTIGRAVITY_GEMINI_DIR",
 ];
 
 pub(crate) fn isolated_environment(env: &[(String, String)]) -> bool {
@@ -1407,21 +1439,7 @@ async fn run_login(
     let (login, _runtime) = crate::credentials::login_runtime(agent)?;
     let agent = &login;
     let p = provider(agent).unwrap();
-    let default_args: &[&str] = match p {
-        "claude" => &["auth", "login", "--claudeai"],
-        "codex" => &["login", "--device-auth"],
-        _ => &["login"],
-    };
-    let command = agent
-        .login_command
-        .as_ref()
-        .map(|c| c.command.as_str())
-        .unwrap_or(p);
-    let args: Vec<&str> = agent
-        .login_command
-        .as_ref()
-        .map(|c| c.args.iter().map(String::as_str).collect())
-        .unwrap_or_else(|| default_args.to_vec());
+    let (command, args) = login_command_line(agent, p, directory(agent).as_deref());
     let mut cmd = tokio::process::Command::new(command);
     cmd.args(args)
         .envs(
@@ -1463,6 +1481,12 @@ async fn run_login(
             "grok" => {
                 cmd.env("GROK_HOME", dir)
                     .env_remove("GROK_AUTH_PROVIDER_COMMAND");
+            }
+            "antigravity" => {
+                cmd.env(
+                    crate::credentials::AGY_NO_UPDATE.0,
+                    crate::credentials::AGY_NO_UPDATE.1,
+                );
             }
             _ => {}
         }
@@ -1526,6 +1550,34 @@ async fn run_login(
     }
 }
 
+/// The login command and its arguments. Antigravity's runs `agy acp --login`
+/// and always gets its directory as `--gemini-dir` (agy reads no variable).
+fn login_command_line(agent: &AgentConfig, p: &str, dir: Option<&Path>) -> (String, Vec<String>) {
+    let default_args: &[&str] = match p {
+        "claude" => &["auth", "login", "--claudeai"],
+        "codex" => &["login", "--device-auth"],
+        "antigravity" => &["acp", "--login"],
+        _ => &["login"],
+    };
+    let default_command = if p == "antigravity" { "agy" } else { p };
+    let command = agent
+        .login_command
+        .as_ref()
+        .map(|c| c.command.clone())
+        .unwrap_or_else(|| default_command.into());
+    let mut args: Vec<String> = agent
+        .login_command
+        .as_ref()
+        .map(|c| c.args.clone())
+        .unwrap_or_else(|| default_args.iter().map(|a| a.to_string()).collect());
+    if p == "antigravity"
+        && let Some(dir) = dir
+    {
+        args.extend(["--gemini-dir".into(), dir.to_string_lossy().into_owned()]);
+    }
+    (command, args)
+}
+
 fn browser_message(output: &str, p: &str) -> Option<String> {
     // Claude prints its sign-in link as an OSC 8 hyperlink,
     // `ESC]8;;<url> BEL <url> ESC]8;; BEL`. Strip OSC sequences as well as CSI
@@ -1542,7 +1594,7 @@ fn browser_message(output: &str, p: &str) -> Option<String> {
         return None;
     }
     let url = matched.as_str().to_string();
-    let code = if p == "claude" {
+    let code = if matches!(p, "claude" | "antigravity") {
         None
     } else {
         regex::Regex::new(r"\b[A-Z0-9]{4,10}(?:-[A-Z0-9]{4,10})+\b")
@@ -1551,7 +1603,7 @@ fn browser_message(output: &str, p: &str) -> Option<String> {
             .filter(|m| m.end() < clean.len() && clean[m.end()..].starts_with(char::is_whitespace))
             .map(|m| m.as_str().to_string())
     };
-    if !matches!(p, "claude" | "kimi") && code.is_none() {
+    if !matches!(p, "claude" | "kimi" | "antigravity") && code.is_none() {
         return None;
     }
     Some(
@@ -1589,12 +1641,12 @@ async fn finish_login(
                     emit(
                         shared,
                         sid,
-                        "For a pasted Claude authorization code, use /login code <code>. Type /login to check progress.",
+                        "For a pasted authorization code, use /login code <code>. Type /login to check progress.",
                     );
                     return Ok(());
                 }
                 // Device-auth commands poll themselves; Claude waits for stdin.
-                if flow.provider == "claude" && !code_sent {
+                if matches!(flow.provider, "claude" | "antigravity") && !code_sent {
                     // Claude's sign-in page may redirect to the CLI's own localhost
                     // listener and show no code at all ("return to the CLI"); the
                     // CLI then finishes by itself. Chordzy 2026-11-19: the router
@@ -1612,7 +1664,8 @@ async fn finish_login(
                             changed.await;
                         }
                     };
-                    let mut prompt = CLAUDE_CODE_PROMPT.to_string();
+                    let base = code_prompt(flow.provider);
+                    let mut prompt = base.to_string();
                     loop {
                         let answer = tokio::select! {
                             answer = ask_code(shared, sid, &prompt) => answer?,
@@ -1630,12 +1683,11 @@ async fn finish_login(
                             if login_done(&flow) {
                                 break;
                             }
-                            prompt = format!("Not signed in yet. {CLAUDE_CODE_PROMPT}");
+                            prompt = format!("Not signed in yet. {base}");
                             continue;
                         }
-                        if !valid_code(&code) {
-                            prompt =
-                                format!("That is not an authorization code. {CLAUDE_CODE_PROMPT}");
+                        if !valid_code(&code, flow.provider) {
+                            prompt = format!("That is not an authorization code. {base}");
                             continue;
                         }
                         flow.input
@@ -1776,6 +1828,7 @@ pub(crate) fn directory_variable(provider: &str) -> &'static str {
         "codex" => "CODEX_HOME",
         "grok" => "GROK_HOME",
         "kimi" => "KIMI_SHARE_DIR",
+        "antigravity" => "ANTIGRAVITY_GEMINI_DIR",
         _ => "HOME",
     }
 }
@@ -1787,6 +1840,7 @@ fn credential_entries(provider: &str) -> &'static [&'static str] {
         "claude" => &[".credentials.json"],
         "codex" | "grok" => &["auth.json"],
         "kimi" => &["credentials"],
+        "antigravity" => &["antigravity-cli/antigravity-oauth-token"],
         _ => &[],
     }
 }
@@ -1951,6 +2005,13 @@ fn adopt_seat(provider: &str, shared: &Path, seat: &Path) -> Result<(), String> 
         let from = shared.join(name);
         if std::fs::symlink_metadata(&from).is_err() {
             continue;
+        }
+        // A login nested below the directory (Antigravity) needs its parent.
+        if let Some(parent) = seat.join(name).parent().filter(|p| *p != seat)
+            && let Err(e) = crate::local_state::private_dir(parent)
+        {
+            remove_entry(seat);
+            return Err(format!("cannot create the directory for {name}: {e}"));
         }
         if let Err(e) = copy_private(&from, &seat.join(name)) {
             remove_entry(seat);
@@ -2398,10 +2459,10 @@ fn remove_credentials(agent: &AgentConfig) -> Result<(), String> {
             )?;
         }
     } else {
-        let path = dir.join(if provider(agent) == Some("kimi") {
-            "credentials/kimi-code.json"
-        } else {
-            "auth.json"
+        let path = dir.join(match provider(agent) {
+            Some("kimi") => "credentials/kimi-code.json",
+            Some("antigravity") => "antigravity-cli/antigravity-oauth-token",
+            _ => "auth.json",
         });
         match std::fs::remove_file(path) {
             Ok(()) => {}
@@ -2745,6 +2806,57 @@ mod tests {
         assert_eq!(
             identity(&agent),
             ("team@example.test".into(), Some("Team".into()))
+        );
+    }
+
+    #[test]
+    fn antigravity_account_is_its_gemini_dir_login() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("gemini");
+        std::fs::create_dir_all(dir.join("antigravity-cli")).unwrap();
+        std::fs::write(
+            dir.join("antigravity-cli/antigravity-oauth-token"),
+            r#"{"token":{"access_token":"a","refresh_token":"r"},"id_token_email":"person@example.test"}"#,
+        )
+        .unwrap();
+        let agent: AgentConfig = serde_yaml::from_str(&format!(
+            "name: work\ncommand: {{type: stdio, command: /opt/bin/agy, env: [{{name: ANTIGRAVITY_GEMINI_DIR, value: {}}}]}}\nmodel_selection: {{type: config-option}}\nmodels: [{{id: gemini-4-neon, cost_rank: 3}}]\n",
+            dir.display()
+        ))
+        .unwrap();
+        assert_eq!(provider(&agent), Some("antigravity"));
+        assert_eq!(identity(&agent), ("person@example.test".into(), None));
+        assert_eq!(
+            login_command_line(&agent, "antigravity", Some(&dir)),
+            (
+                "agy".to_string(),
+                ["acp", "--login", "--gemini-dir", &dir.to_string_lossy()]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
+        assert_eq!(login_command_line(&agent, "grok", Some(&dir)).1, ["login"]);
+    }
+
+    #[test]
+    fn google_authorization_codes_are_accepted_only_for_antigravity() {
+        for code in [
+            "4/0Abc-_x",
+            "http://localhost:8085/?state=s&code=4/0AUn6Hd-ZR7G_x&scope=https://www.googleapis.com/auth/x",
+        ] {
+            assert!(valid_code(code, "antigravity"), "{code}");
+            assert!(!valid_code(code, "claude"), "{code}");
+        }
+        assert!(!valid_code("4/0A b", "antigravity"));
+        assert!(valid_code("abcd#ef_g-h", "claude"));
+        assert!(code_prompt("antigravity").starts_with("Paste the Antigravity authorization code"));
+        assert_eq!(
+            code_prompt("antigravity").strip_prefix("Paste the Antigravity"),
+            CLAUDE_CODE_PROMPT.strip_prefix("Paste the Claude")
+        );
+        assert_eq!(
+            browser_message("Open this link in a browser to log in with Google:\n\n  https://accounts.google.com/o/oauth2/auth?x=1\n\nThen paste", "antigravity").as_deref(),
+            Some("Open https://accounts.google.com/o/oauth2/auth?x=1")
         );
     }
 

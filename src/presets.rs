@@ -787,6 +787,7 @@ mod tests {
             ("/opt/bin/codex-acp", "codex"),
             ("/usr/local/bin/claude-agent-acp", "claude"),
             ("kimi", "kimi"),
+            ("/usr/local/bin/agy", "antigravity"),
         ] {
             let entry = yaml(&format!("name: x\ncommand: {{ command: {program} }}\n"));
             assert_eq!(

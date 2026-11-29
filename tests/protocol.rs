@@ -2846,6 +2846,60 @@ async fn evaluator_cannot_invent_a_catalog_gate_for_client_mcp() {
 }
 
 #[tokio::test]
+async fn native_effort_reaches_an_antigravity_thought_level_option() {
+    let state = temp_state_file("thought-level");
+    let log = state.with_file_name("mock.jsonl");
+    let scores = std::env::temp_dir().join(format!(
+        "router-acp-thought-level-{}.yaml",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(
+        &scores,
+        "models:\n  - { id: m1, effort_levels: [low, high] }\n",
+    )
+    .unwrap();
+    let yaml = format!(
+        "state_file: {}\nscore_table: {}\ndelegation: {{ enabled: false }}\nagents:\n{}",
+        state.display(),
+        scores.display(),
+        agent_yaml(
+            "mock",
+            &[("m1", 1)],
+            &[
+                ("MOCK_NATIVE_EFFORTS", "1"),
+                ("MOCK_EFFORT_OPTION", "thought_level"),
+                ("MOCK_LOG", log.to_str().unwrap()),
+            ],
+        ),
+    );
+    run_test(yaml, async |cx, _observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        for (option, value) in [("router.candidate", "mock/m1"), ("router.effort", "high")] {
+            cx.send_request(SetSessionConfigOptionRequest::new(
+                sid.clone(),
+                option.to_string(),
+                SessionConfigOptionValue::value_id(value),
+            ))
+            .block_task()
+            .await?;
+        }
+        prompt_text(&cx, &sid, "a tiny typo").await?;
+        let events = read_log(&log);
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "set_config_option"
+                    && event["configId"] == "thought_level"
+                    && event["value"] == "high"),
+            "effort must be set through thought_level: {events:?}"
+        );
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn post_pin_effort_config_and_directives_apply_without_ignore_notices() {
     let state = temp_state_file("post-pin-effort");
     let scores = std::env::temp_dir().join(format!(

@@ -7,7 +7,8 @@ plus N ACP **client** connections downstream to seat-authenticated adapters
 `kimi-cli` — the last two are CLIs that are themselves ACP agents via `grok
 agent stdio` / `kimi acp`, both wired as `spawn-config` agents with
 `--model ${model_id}` (`lineage: xai` / `lineage: moonshot`; `grok login` /
-`kimi login` for auth). It routes each new conversation to the
+`kimi login` for auth) — plus Google's Antigravity CLI `agy` (`agy acp`, a
+`config-option` agent, `lineage: google`, `agy acp --login`). It routes each new conversation to the
 best `(agent, model)` candidate, pins it, relays everything, and offers a
 `delegate_task` MCP tool for cheaper sub-sessions. Built against
 `agent-client-protocol` **1.2.0** (Rust SDK). The original build spec
@@ -127,8 +128,10 @@ SDK traps below, which were all discovered the hard way.
 
 - Never call provider model APIs; everything goes through ACP adapters.
 - **Credential authority:** `src/credentials.rs` is the only canonical writer
-  for Claude, Codex, Grok, and Kimi credentials. Native adapters receive
-  private access-only runtime stores. Kory and other hosts consume native
+  for Claude, Codex, Grok, Kimi, and Antigravity credentials. Native adapters receive
+  private access-only runtime stores. Antigravity alone gets its refresh token:
+  the router cannot refresh it (that needs agy's client secret), so agy renews
+  its private runtime copy itself; Google's refresh token does not rotate. Kory and other hosts consume native
   `account-status` JSON and delegate native ACP `/login`; they never parse
   error strings or probes as logout evidence, or read, write, refresh, swap,
   or remove LLM tokens. A per-credential OS lock is allowed only for
@@ -629,6 +632,23 @@ fails.
   default, acceptEdits, plan, dontAsk, bypassPermissions`; codex modes:
   `read-only, agent, agent-full-access`. To re-discover ids, declare a bogus model and
   read the `available=[…]` warning under `RUST_LOG=router_acp=debug`.
+- **antigravity** (Google `agy` 1.5.19): `agy acp` is a native ACP agent
+  (loadSession, session resume/close/load/list; Google OAuth auth methods).
+  `session/new` returns config options `model` (`gemini-4-neon`, `-carbon`,
+  `-argon`, `-hydrogen`, `gemini-3.8-flash`), `thought_level`
+  (low|medium|high|xhigh; matched by `apply_native_effort`) and `mode`
+  (default|accept-edits|auto|plan). State lives under `--gemini-dir <abs>`
+  (after `acp`; default `~/.gemini`, no env var): the router's
+  `ANTIGRAVITY_GEMINI_DIR` becomes that flag at every spawn
+  (`credentials::gemini_dir_args`), and every agy process runs with
+  `AGY_CLI_DISABLE_AUTO_UPDATE=1` (set in code: a configured `env` list
+  replaces the preset's). Token: `<dir>/antigravity-cli/antigravity-oauth-token`
+  (`{"token":{access_token,refresh_token,expiry,…},"id_token_email"}`, 0600).
+  Login `agy acp --gemini-dir <dir> --login` prints a Google URL, reads one
+  line (code like `4/0A…` or the landing URL), prints `Logged in as <email>.`
+  Signed out, `session/new` fails "Authentication required"; no
+  `auth_probe` (`agy models` rejects `--gemini-dir`). No usage meter or
+  llm_proxy.
 - The user prefers Claude (bigger plan): `preference: 0.05` on the claude
   agent, `cost_quality_tradeoff: 3`. History: routing once sent an hour-long
   investigation to `gpt-5.4-mini` because a broad `*gpt-5*` score pattern
