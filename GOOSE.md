@@ -10,6 +10,11 @@ Then run goose with `goose`. Go thru the config flow for claude and/or codex.
 
 # Using router-acp with goose
 
+Kory messages typed during a running turn use live steering. If the adapter does
+not implement steering (Antigravity 1.5.20), the router ends the current turn so
+Kory can send its retained message as the next prompt in the same conversation.
+The router displays a notice when this fallback interrupts the turn.
+
 Exact install steps for goose ≥ 1.41 on macOS, written for a machine that
 already uses the built-in `claude-acp` and `codex-acp` goose providers —
 **both of which stay untouched**. The router gets its own provider slot, so

@@ -1687,6 +1687,10 @@ async fn main() {
                             if msg.method() == "_session/steering" =>
                         {
                             mock.log(json!({"event": "steer", "params": msg.params()}));
+                            if std::env::var_os("MOCK_STEERING_UNSUPPORTED").is_some() {
+                                responder.respond_with_error(AcpError::method_not_found())?;
+                                return Ok(Handled::Yes);
+                            }
                             let declined = msg.params().to_string().contains("DECLINED-STEER");
                             responder.respond(
                                 json!({"outcome": if declined { "declined" } else { "injected" }}),

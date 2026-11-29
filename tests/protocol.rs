@@ -1159,6 +1159,127 @@ async fn park_on_managed_background(
 }
 
 #[tokio::test]
+async fn unsupported_client_steering_ends_only_its_turn_and_followups_reach_the_agent() {
+    let state = temp_state_file("unsupported-client-steer");
+    let log = temp_log("unsupported-client-steer");
+    let yaml = format!(
+        "state_file: {}\ndelegation: {{ enabled: false }}\nagents:\n{}",
+        state.display(),
+        agent_yaml(
+            "mock",
+            &[("m1", 1)],
+            &[
+                ("MOCK_LOG", log.to_str().unwrap()),
+                ("MOCK_STEERING_UNSUPPORTED", "1"),
+            ]
+        )
+    );
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        let monitor = new_session(&cx).await?.session_id.0.to_string();
+        let other = new_session(&cx).await?.session_id.0.to_string();
+        let start = |sid: String, text: &'static str| {
+            let cx = cx.clone();
+            tokio::spawn(async move { prompt_text(&cx, &sid, text).await })
+        };
+        let monitor_turn = start(monitor.clone(), "monitor-first\nSLEEP:60000");
+        let other_turn = start(other.clone(), "other-first\nSLEEP:60000");
+        wait_for_mock_prompt(&log, "monitor-first").await;
+        wait_for_mock_prompt(&log, "other-first").await;
+        let steer = |text: &str| {
+            agent_client_protocol::UntypedMessage::new(
+            "_session/steering",
+            serde_json::json!({"sessionId": monitor, "prompt": [{"type": "text", "text": text}]}),
+        ).unwrap()
+        };
+        let answer = cx
+            .send_request(steer("monitor-second"))
+            .block_task()
+            .await?;
+        assert_eq!(
+            answer["outcome"], "declined",
+            "the client must retain its message"
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(5), monitor_turn)
+            .await
+            .unwrap()
+            .unwrap()?;
+        assert_eq!(ended.stop_reason, StopReason::Cancelled);
+        assert!(
+            !other_turn.is_finished(),
+            "another Antigravity session must keep running"
+        );
+        assert!(agent_text(&observed, &monitor).contains("does not support live steering"));
+        assert!(
+            mock_prompts(&log, "monitor-second").is_empty(),
+            "steering did not claim delivery"
+        );
+        // Kory retains a declined steer, then sends it as a fresh prompt at the boundary.
+        assert_eq!(
+            prompt_text(&cx, &monitor, "monitor-second")
+                .await?
+                .stop_reason,
+            StopReason::EndTurn
+        );
+        assert_eq!(
+            prompt_text(&cx, &monitor, "monitor-third")
+                .await?
+                .stop_reason,
+            StopReason::EndTurn
+        );
+        for text in ["monitor-second", "monitor-third"] {
+            assert_eq!(
+                mock_prompts(&log, text).len(),
+                1,
+                "follow-up must arrive exactly once"
+            );
+            assert!(agent_text(&observed, &monitor).contains(text));
+        }
+        let events = read_log(&log);
+        let first = &events[mock_prompts(&log, "monitor-first")[0]];
+        let second = &events[mock_prompts(&log, "monitor-second")[0]];
+        assert_eq!(
+            first["sessionId"], second["sessionId"],
+            "keep the same downstream conversation"
+        );
+        assert!(
+            second["text"]
+                .as_str()
+                .unwrap()
+                .contains("interruption, not an operator refusal")
+        );
+        let cancels = events.iter().filter(|e| e["event"] == "cancel").count();
+        assert!(cancels > 0);
+        assert!(
+            events
+                .iter()
+                .filter(|e| e["event"] == "cancel")
+                .all(|e| e["sessionId"] == first["sessionId"])
+        );
+        // An idle unsupported steer also stays with the client, without cancelling a later turn.
+        assert_eq!(
+            cx.send_request(steer("idle-message")).block_task().await?["outcome"],
+            "declined"
+        );
+        assert_eq!(
+            read_log(&log)
+                .iter()
+                .filter(|e| e["event"] == "cancel")
+                .count(),
+            cancels
+        );
+        assert!(!shared.with_session(&monitor, |s| s.cancelled).unwrap());
+        cx.send_notification(CancelNotification::new(other))?;
+        tokio::time::timeout(Duration::from_secs(5), other_turn)
+            .await
+            .unwrap()
+            .unwrap()?;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn user_steer_interrupts_turn_parked_on_managed_background() {
     let state = temp_state_file("managed-background-steer");
     // SAFETY: test-scoped env mutation; identical value in every test.

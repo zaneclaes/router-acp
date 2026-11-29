@@ -3495,7 +3495,7 @@ agents:
         let home = root.path();
         let (x, y) = (home.join("x"), home.join("y"));
         let mut other_models = grok_agent("grok@models", home, &y);
-        other_models.models.truncate(0);
+        other_models.models.clear();
         let mut agents = vec![
             grok_agent("grok@second", home, &y),
             grok_agent("grok@shared", home, &x),

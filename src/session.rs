@@ -240,6 +240,8 @@ pub struct RouterSession {
     pub pinning: bool,
     /// Per-session activity fence. Idle planner wakes never race a client turn.
     pub prompt_activity: usize,
+    /// Changes at every turn admission so a late steering reply cannot cancel a newer turn.
+    pub prompt_epoch: u64,
     pub planner_wake_active: bool,
     pub cancelled: bool,
     pub delegate_token: Option<String>,
@@ -511,6 +513,7 @@ impl RouterSession {
             pin: None,
             pinning: false,
             prompt_activity: 0,
+            prompt_epoch: 0,
             planner_wake_active: false,
             cancelled: false,
             delegate_token: None,
@@ -620,6 +623,7 @@ impl RouterSession {
             pin: None,
             pinning: false,
             prompt_activity: 0,
+            prompt_epoch: 0,
             planner_wake_active: false,
             cancelled: false,
             delegate_token: None,
@@ -12896,6 +12900,45 @@ fn log_user_steer(
     })
 }
 
+/// An ACP adapter owns its agent loop. Passing method-not-found upstream makes
+/// Kory queue in its local loop, which cannot run until this prompt ends. Retain
+/// client custody (`declined`) and cancel only the turn that rejected steering.
+fn client_steer_prompt_boundary(
+    shared: &Arc<Shared>,
+    sid: &str,
+    conn: &ConnectionTo<AgentPeer>,
+    down_sid: &str,
+    epoch: Option<u64>,
+) -> Result<(), AcpError> {
+    let interrupted = shared
+        .with_session(sid, |s| -> Result<bool, AcpError> {
+            if s.prompt_activity == 0
+                || s.cancelled
+                || Some(s.prompt_epoch) != epoch
+                || !s.pin.as_ref().is_some_and(|p| p.downstream_sid == down_sid)
+            {
+                return Ok(false);
+            }
+            // Queue cancellation under the same lock as the epoch check: a newer
+            // prompt cannot start between checking its identity and sending cancel.
+            conn.send_notification(CancelNotification::new(down_sid.to_string()))?;
+            s.cancelled = true;
+            s.pending_injects
+                .push(crate::planner_preempt::INTERRUPTED_TOOLS_NOTE.to_string());
+            Ok(true)
+        })
+        .unwrap_or(Ok(false))?;
+    if interrupted {
+        notify_user(
+            shared,
+            sid,
+            "router-acp · this agent does not support live steering; ending the current turn so your queued message can run next",
+        );
+        flush_pending_disclosure(shared, sid);
+    }
+    Ok(())
+}
+
 fn on_catch_all(shared: Arc<Shared>, message: Dispatch) -> Result<Handled<Dispatch>, AcpError> {
     if let Dispatch::Request(msg, responder) = message {
         // kory's run census and `/shutdown`. Both read the whole planner document under the
@@ -13061,15 +13104,22 @@ fn relay_catch_all(shared: Arc<Shared>, message: Dispatch) -> Result<Handled<Dis
                         .map(|_| Handled::Yes);
                 }
                 let task_shared = shared.clone();
+                let prompt_epoch = shared.with_session(&router_sid, |s| s.prompt_epoch);
                 shared
                     .upstream()
                     .ok_or_else(AcpError::internal_error)?
                     .spawn(async move {
-                        let result = conn
+                        let mut result = conn
                             .send_request(fwd)
                             .forward_cancellation_from(responder.cancellation())
                             .block_task()
                             .await;
+                        let unsupported = matches!(&result, Err(error) if error.code == agent_client_protocol::ErrorCode::MethodNotFound);
+                        if unsupported {
+                            result = client_steer_prompt_boundary(
+                                &task_shared, &router_sid, &conn, &down_sid, prompt_epoch,
+                            ).map(|()| json!({"outcome": "declined"}));
+                        }
                         let injected = result
                             .as_ref()
                             .ok()
@@ -13087,7 +13137,7 @@ fn relay_catch_all(shared: Arc<Shared>, message: Dispatch) -> Result<Handled<Dis
                         // A steer the downstream would not take must not wait
                         // behind router-owned work: cancel that turn, so the
                         // client's follow-up prompt runs at once.
-                        if !injected
+                        if !unsupported && !injected
                             && crate::planner_preempt::router_turn_in_flight(
                                 &task_shared,
                                 &router_sid,
