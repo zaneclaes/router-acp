@@ -945,6 +945,7 @@ agents:
 
     #[tokio::test]
     async fn a_seat_whose_cli_is_missing_here_is_cordoned_without_spawning() {
+        use crate::session::CandidateStatus;
         let yaml = r#"
 agents:
   - name: claude
