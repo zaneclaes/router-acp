@@ -208,7 +208,9 @@ fn codex_hook_trust_env(env: &mut Vec<(String, String)>) {
 /// the 120 s `session/new` deadline turned one slow server into "session/new … timed out" on every
 /// dispatch (Chordzy 2026-11-20 08:20Z onward, about 6 of 50 workers live).
 fn mcp_startup_timeout_ms(session_new_deadline_ms: u64) -> u64 {
-    session_new_deadline_ms.saturating_sub(30_000).clamp(30_000, 90_000)
+    session_new_deadline_ms
+        .saturating_sub(30_000)
+        .clamp(30_000, 90_000)
 }
 
 /// Claude Code connects stdio MCP servers in batches (default 3), so one slow server per batch
@@ -221,10 +223,16 @@ fn mcp_startup_timeout_env(env: &mut Vec<(String, String)>, session_new_deadline
         !env.iter().any(|(set, _)| set == name) && std::env::var_os(name).is_none()
     };
     if unset(env, "MCP_SERVER_CONNECTION_BATCH_SIZE") {
-        env.push(("MCP_SERVER_CONNECTION_BATCH_SIZE".into(), MCP_CONNECTION_BATCH_SIZE.into()));
+        env.push((
+            "MCP_SERVER_CONNECTION_BATCH_SIZE".into(),
+            MCP_CONNECTION_BATCH_SIZE.into(),
+        ));
     }
     if unset(env, "MCP_TIMEOUT") {
-        env.push(("MCP_TIMEOUT".into(), mcp_startup_timeout_ms(session_new_deadline_ms).to_string()));
+        env.push((
+            "MCP_TIMEOUT".into(),
+            mcp_startup_timeout_ms(session_new_deadline_ms).to_string(),
+        ));
     }
 }
 
@@ -830,7 +838,9 @@ mod tests {
 
     #[test]
     fn claude_adapters_get_a_long_mcp_startup_timeout_unless_one_is_set() {
-        if std::env::var_os("MCP_TIMEOUT").is_some() || std::env::var_os("MCP_SERVER_CONNECTION_BATCH_SIZE").is_some() {
+        if std::env::var_os("MCP_TIMEOUT").is_some()
+            || std::env::var_os("MCP_SERVER_CONNECTION_BATCH_SIZE").is_some()
+        {
             return; // the host's own value wins and is inherited as-is
         }
         let mut env = Vec::new();
@@ -838,7 +848,10 @@ mod tests {
         assert_eq!(
             env,
             vec![
-                ("MCP_SERVER_CONNECTION_BATCH_SIZE".to_string(), MCP_CONNECTION_BATCH_SIZE.to_string()),
+                (
+                    "MCP_SERVER_CONNECTION_BATCH_SIZE".to_string(),
+                    MCP_CONNECTION_BATCH_SIZE.to_string()
+                ),
                 ("MCP_TIMEOUT".to_string(), "90000".to_string())
             ]
         );
@@ -848,14 +861,20 @@ mod tests {
         assert_eq!(mcp_startup_timeout_ms(600_000), 90_000);
         let mut explicit = vec![
             ("MCP_TIMEOUT".to_string(), "5000".to_string()),
-            ("MCP_SERVER_CONNECTION_BATCH_SIZE".to_string(), "2".to_string()),
+            (
+                "MCP_SERVER_CONNECTION_BATCH_SIZE".to_string(),
+                "2".to_string(),
+            ),
         ];
         mcp_startup_timeout_env(&mut explicit, 120_000);
         assert_eq!(
             explicit,
             vec![
                 ("MCP_TIMEOUT".to_string(), "5000".to_string()),
-                ("MCP_SERVER_CONNECTION_BATCH_SIZE".to_string(), "2".to_string())
+                (
+                    "MCP_SERVER_CONNECTION_BATCH_SIZE".to_string(),
+                    "2".to_string()
+                )
             ]
         );
     }

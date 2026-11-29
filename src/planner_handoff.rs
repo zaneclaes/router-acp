@@ -509,11 +509,18 @@ pub(crate) fn tick(shared: &Arc<Shared>, sid: &str, run: &PlannerRun) -> bool {
         let shared = shared.clone();
         let sid = sid.to_string();
         tokio::spawn(async move {
-            tracing::warn!(session = sid, "context backstop reached mid-turn: interrupting the parent for its handoff");
+            tracing::warn!(
+                session = sid,
+                "context backstop reached mid-turn: interrupting the parent for its handoff"
+            );
             let ended = crate::planner_preempt::preempt(&shared, &sid).await;
             shared.with_session(&sid, |s| s.parent_handoff.interrupting = false);
             if !ended {
-                error(&shared, &sid, "the parent turn did not end after the backstop interrupted it");
+                error(
+                    &shared,
+                    &sid,
+                    "the parent turn did not end after the backstop interrupted it",
+                );
             }
         });
     }
@@ -617,11 +624,14 @@ async fn prepare_parent(shared: &Arc<Shared>, sid: &str) -> Result<Prepared, Str
         })
         .ok_or("parent missing")?;
     let old = old.ok_or("parent is unpinned")?;
-    let selection = session::parent_handoff_plan(shared, sid).await.map_err(|e| e.to_string())?;
+    let selection = session::parent_handoff_plan(shared, sid)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut servers = session::mcp_servers_without_parent(shared, sid, &selection.candidate, &mcp)
         .map_err(|e| e.to_string())?;
-    let (server, token) = crate::delegate_mcp::prepared_parent_server(shared, sid, &selection.candidate)
-        .ok_or("parent tools unavailable")?;
+    let (server, token) =
+        crate::delegate_mcp::prepared_parent_server(shared, sid, &selection.candidate)
+            .ok_or("parent tools unavailable")?;
     servers.push(server);
     let mut cleanup = TokenCleanup {
         shared: shared.clone(),
@@ -664,8 +674,9 @@ async fn prepare_parent(shared: &Arc<Shared>, sid: &str) -> Result<Prepared, Str
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let id = session::resolve_mode_id(shared, &prepared.selection.candidate.agent, mode, &modes)
-            .ok_or("standby does not support the active permission mode")?;
+        let id =
+            session::resolve_mode_id(shared, &prepared.selection.candidate.agent, mode, &modes)
+                .ok_or("standby does not support the active permission mode")?;
         prepared
             .opened
             .conn
@@ -677,9 +688,15 @@ async fn prepare_parent(shared: &Arc<Shared>, sid: &str) -> Result<Prepared, Str
             .await
             .map_err(|e| e.to_string())?;
     }
-    let (_, effort, _) = session::opened_session_effort(shared, sid,
-        &prepared.selection.candidate, &prepared.selection.profile, &prepared.opened)
-        .await.map_err(|e| e.to_string())?;
+    let (_, effort, _) = session::opened_session_effort(
+        shared,
+        sid,
+        &prepared.selection.candidate,
+        &prepared.selection.profile,
+        &prepared.opened,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     prepared.effort = effort;
     Ok(prepared)
 }
@@ -834,7 +851,9 @@ async fn cutover(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
         return Err("run is not available for handoff".into());
     }
     let paths = checkpoint(shared, sid, &run, "handoff").await?;
-    let current = session::parent_handoff_plan(shared, sid).await.map_err(|e| e.to_string())?;
+    let current = session::parent_handoff_plan(shared, sid)
+        .await
+        .map_err(|e| e.to_string())?;
     // Reload after export and availability refresh: children and watchers may have advanced.
     // Never save the old snapshot back over live state or require workers to stop.
     let latest = planner_workflow::load(shared, sid)?.ok_or("run missing")?;
@@ -857,8 +876,11 @@ async fn cutover(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
     if !still_current {
         return Err("parent route changed".into());
     }
-    if current.candidate != prepared.selection.candidate || current.user_pick != prepared.selection.user_pick
-        || current.effort != prepared.selection.effort || current.explicit_effort != prepared.selection.explicit_effort {
+    if current.candidate != prepared.selection.candidate
+        || current.user_pick != prepared.selection.user_pick
+        || current.effort != prepared.selection.effort
+        || current.explicit_effort != prepared.selection.explicit_effort
+    {
         return Err("current routing winner changed; preparing a new standby".into());
     }
     prepared.selection = current;
@@ -905,8 +927,17 @@ async fn cutover(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
     // routing decision's transient evidence is obsolete.
     let mut routing = persisted.routing.take().unwrap_or_else(|| json!({}));
     if let Some(fields) = routing.as_object_mut() {
-        for key in ["note", "ticket_enrichment_chars", "failover", "skipped", "cordoned",
-            "usage_cordons", "availability", "excluded", "cordon_redirect"] {
+        for key in [
+            "note",
+            "ticket_enrichment_chars",
+            "failover",
+            "skipped",
+            "cordoned",
+            "usage_cordons",
+            "availability",
+            "excluded",
+            "cordon_redirect",
+        ] {
             fields.remove(key);
         }
     }
@@ -930,8 +961,13 @@ async fn cutover(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
     routing["parent_handoff"] = json!({"checkpoint_revision":run.revision,
         "from":prepared.old.downstream_sid,"to":prepared.opened.downstream_sid});
     persisted.routing = Some(routing);
-    crate::restoration::retarget_config(shared, sid, &mut persisted,
-        &prepared.selection.candidate, prepared.selection.user_pick)?;
+    crate::restoration::retarget_config(
+        shared,
+        sid,
+        &mut persisted,
+        &prepared.selection.candidate,
+        prepared.selection.user_pick,
+    )?;
     if !shared
         .delegate_tokens
         .lock()
@@ -957,7 +993,9 @@ async fn cutover(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
             router_sid: sid.into(),
         },
     );
-    let pin_quality = shared.scores_for(sid, &prepared.selection.candidate).quality(prepared.selection.profile.class);
+    let pin_quality = shared
+        .scores_for(sid, &prepared.selection.candidate)
+        .quality(prepared.selection.profile.class);
     shared.with_session(sid, |s| {
         s.pin = Some(PinInfo {
             candidate: prepared.selection.candidate.clone(),
@@ -1084,7 +1122,10 @@ mod tests {
             ..Default::default()
         };
         h.usage(230_000, 258_400);
-        assert!(!h.backstop_due(), "89% of the raw size: the old measure never fired before compaction");
+        assert!(
+            !h.backstop_due(),
+            "89% of the raw size: the old measure never fired before compaction"
+        );
         h.usage(230_000, budget);
         assert!(h.backstop_due(), "97% of the compaction budget");
     }

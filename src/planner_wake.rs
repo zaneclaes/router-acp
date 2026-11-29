@@ -29,12 +29,14 @@ impl DeliveryObservation {
             owner_pid,
             owner_started_at_ms,
             at: now,
-            eligible_since: eligible.filter(|_| reason != "active-turn-boundary").map(|key| {
-                previous
-                    .filter(|old| old.wake.as_deref() == Some(key))
-                    .and_then(|old| old.eligible_since)
-                    .unwrap_or(now)
-            }),
+            eligible_since: eligible
+                .filter(|_| reason != "active-turn-boundary")
+                .map(|key| {
+                    previous
+                        .filter(|old| old.wake.as_deref() == Some(key))
+                        .and_then(|old| old.eligible_since)
+                        .unwrap_or(now)
+                }),
             reason: reason.into(),
             wake: eligible.map(str::to_string),
         }
@@ -300,7 +302,12 @@ fn restart_toolless_workers(shared: &Arc<Shared>, sid: &str) {
         if router_sid != sid {
             continue;
         }
-        tracing::warn!(session = sid, child, work = identity.work_id, "router-worker never connected; restarting the worker");
+        tracing::warn!(
+            session = sid,
+            child,
+            work = identity.work_id,
+            "router-worker never connected; restarting the worker"
+        );
         crate::planner_client::stop_child(shared, sid, &child);
         let _ = planner_workflow::attempt_ended(
             shared,
@@ -311,13 +318,23 @@ fn restart_toolless_workers(shared: &Arc<Shared>, sid: &str) {
             true,
         );
     }
-    let live: std::collections::HashSet<String> =
-        shared.delegate_tokens.lock().unwrap().keys().cloned().collect();
-    shared.worker_token_minted.lock().unwrap().retain(|token, _| live.contains(token));
+    let live: std::collections::HashSet<String> = shared
+        .delegate_tokens
+        .lock()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    shared
+        .worker_token_minted
+        .lock()
+        .unwrap()
+        .retain(|token, _| live.contains(token));
 }
 
 /// One batch of deferred custody checks at a time, process-wide.
-static DEFERRED_CUSTODY_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DEFERRED_CUSTODY_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 const DEFERRED_CUSTODY_BATCH: usize = 50;
 
 /// Finish the custody checks adoption's 30 s budget cut off, off the critical path.
@@ -354,7 +371,12 @@ fn finish_deferred_custody(shared: &Arc<Shared>, sid: &str, run: &planner_workfl
         if let Err(error) = saved {
             tracing::warn!(session = sid, %error, "deferred custody results not saved");
         } else {
-            tracing::info!(session = sid, checked = checked.len(), cleared, "deferred adoption custody checked");
+            tracing::info!(
+                session = sid,
+                checked = checked.len(),
+                cleared,
+                "deferred adoption custody checked"
+            );
         }
         DEFERRED_CUSTODY_RUNNING.store(false, Ordering::SeqCst);
     });
@@ -397,17 +419,26 @@ fn steer_pending(shared: &Arc<Shared>, sid: &str, run: &planner_workflow::Planne
         return;
     }
     let steered = crate::planner_guard::with_runtime(shared, sid, |rt| rt.steered.clone());
-    let parked = shared.background_interrupts.lock().unwrap().contains_key(sid);
+    let parked = shared
+        .background_interrupts
+        .lock()
+        .unwrap()
+        .contains_key(sid);
     // The model has ended its turn while the client still owns a terminal.
     // Ordinary results can reach that boundary without interrupting work.
     // Use the run's normal pending filter, including dormant custody exclusions.
-    let pending = parked.then(|| run.pending_wakes()
-        .map(|(id, wake)| (id.clone(), wake.clone())).collect());
+    let pending = parked.then(|| {
+        run.pending_wakes()
+            .map(|(id, wake)| (id.clone(), wake.clone()))
+            .collect()
+    });
     let Some((key, text)) = pending_steer_at_boundary(
-        &run.parent_queue, pending.as_ref().unwrap_or(&run.wakes), &steered, &run.works,
+        &run.parent_queue,
+        pending.as_ref().unwrap_or(&run.wakes),
+        &steered,
+        &run.works,
         parked.then(|| chrono::Utc::now().timestamp()),
-    )
-    else {
+    ) else {
         observe_delivery(shared, sid, "no-pending-steer", None);
         return;
     };
@@ -436,8 +467,11 @@ fn steer_pending(shared: &Arc<Shared>, sid: &str, run: &planner_workflow::Planne
         .wakes
         .get(&key)
         .is_some_and(|wake| ownership_handoff(&key, wake, &run.works));
-    let ordinary = !key.starts_with("input:") && !ownership && !release_audit
-        && !key.starts_with("release:") && !key.starts_with("capacity:")
+    let ordinary = !key.starts_with("input:")
+        && !ownership
+        && !release_audit
+        && !key.starts_with("release:")
+        && !key.starts_with("capacity:")
         && !key.starts_with("observation:ci-job-failures");
     let claimed = crate::planner_guard::with_runtime(shared, sid, |rt| {
         if interrupt && !rt.steering {
@@ -1552,9 +1586,21 @@ mod steer_tests {
         assert_eq!(retry.eligible_since, Some(100));
         let waiting = DeliveryObservation::next(Some(&retry), "tools-in-flight", None, 300);
         assert_eq!(waiting.eligible_since, None);
-        let boundary = DeliveryObservation::next(Some(&retry), "active-turn-boundary", Some("capacity:a"), 300);
-        assert_eq!(boundary.eligible_since, None, "queued active-turn work has no delivery deadline");
-        assert_eq!(boundary.wake.as_deref(), Some("capacity:a"), "retain the deferred item's identity for recovery evidence");
+        let boundary = DeliveryObservation::next(
+            Some(&retry),
+            "active-turn-boundary",
+            Some("capacity:a"),
+            300,
+        );
+        assert_eq!(
+            boundary.eligible_since, None,
+            "queued active-turn work has no delivery deadline"
+        );
+        assert_eq!(
+            boundary.wake.as_deref(),
+            Some("capacity:a"),
+            "retain the deferred item's identity for recovery evidence"
+        );
         let resumed =
             DeliveryObservation::next(Some(&waiting), "steer-attempt", Some("capacity:a"), 400);
         assert_eq!(resumed.eligible_since, Some(400));
@@ -1657,7 +1703,11 @@ mod steer_tests {
         );
         // A parked boundary, unlike an active turn, is eligible for automatic delivery.
         let (parked, _receiver) = tokio::sync::oneshot::channel();
-        shared.background_interrupts.lock().unwrap().insert(sid.into(), parked);
+        shared
+            .background_interrupts
+            .lock()
+            .unwrap()
+            .insert(sid.into(), parked);
         // Keep this test on the synchronous delivery decision; an outstanding
         // attempt defers retry, but the actionable correction stays visible.
         crate::planner_guard::with_runtime(&shared, sid, |rt| {
@@ -1829,10 +1879,13 @@ mod steer_tests {
     fn a_claimed_interrupt_does_not_shadow_a_later_one() {
         fn urgent(id: &str) -> planner_workflow::QueuedParentInput {
             let mut item = input(id, true);
-            item.request = PromptRequest::new("s".to_string(), vec![ContentBlock::from(id.to_string())])
-                .meta(serde_json::from_value(json!({"router_acp": {
-                    "agent_origin": true, "input_id": id, "interrupt": true
-                }})).ok());
+            item.request =
+                PromptRequest::new("s".to_string(), vec![ContentBlock::from(id.to_string())]).meta(
+                    serde_json::from_value(json!({"router_acp": {
+                        "agent_origin": true, "input_id": id, "interrupt": true
+                    }}))
+                    .ok(),
+                );
             item
         }
         let queue = vec![urgent("first"), urgent("second")];
@@ -1844,7 +1897,10 @@ mod steer_tests {
                 ..Default::default()
             },
         )]);
-        assert_eq!(pending_steer(&queue, &wakes, &HashSet::new()).unwrap().0, "input:second");
+        assert_eq!(
+            pending_steer(&queue, &wakes, &HashSet::new()).unwrap().0,
+            "input:second"
+        );
     }
 
     /// `send-input --interrupt`: steered ahead of an older queued correction,
@@ -2225,8 +2281,15 @@ mod steer_tests {
         );
         wakes.insert("input:typed".into(), wake("queued operator input"));
         assert_eq!(
-            pending_steer_at_boundary(&operator, &wakes, &HashSet::new(), &BTreeMap::new(), Some(100))
-                .unwrap().0,
+            pending_steer_at_boundary(
+                &operator,
+                &wakes,
+                &HashSet::new(),
+                &BTreeMap::new(),
+                Some(100)
+            )
+            .unwrap()
+            .0,
             "observation:ci-job-failures:staging",
             "parking must not reinterpret human input as an ordinary wake"
         );
@@ -2248,16 +2311,23 @@ mod steer_tests {
         let parked = |wakes: &BTreeMap<String, planner_workflow::Wake>, marks: &HashSet<String>| {
             pending_steer_at_boundary(&[], wakes, marks, &work, Some(100))
         };
-        let (id, _) = parked(&wakes, &HashSet::new()).expect("parked model receives ordinary CI result");
+        let (id, _) =
+            parked(&wakes, &HashSet::new()).expect("parked model receives ordinary CI result");
         assert_eq!(id, "observation:ci:dashboard-r1");
         wakes.get_mut(&id).unwrap().retry_after = 101;
         assert_eq!(parked(&wakes, &HashSet::new()).unwrap().0, "audit:2");
         let marks = HashSet::from([steer_mark("audit:2", "defect")]);
-        assert!(parked(&wakes, &marks).is_none(), "backoff and already-steered work stay pending");
+        assert!(
+            parked(&wakes, &marks).is_none(),
+            "backoff and already-steered work stay pending"
+        );
         wakes.get_mut(&id).unwrap().retry_after = 0;
         wakes.get_mut(&id).unwrap().claim_pid = std::process::id();
         wakes.get_mut(&id).unwrap().claim_started_at_ms = planner_workflow::process_identity().1;
-        assert!(parked(&wakes, &marks).is_none(), "a live owner keeps ordinary wake custody");
+        assert!(
+            parked(&wakes, &marks).is_none(),
+            "a live owner keeps ordinary wake custody"
+        );
         let mut done = wake("round passed");
         done.acknowledged = true;
         wakes.insert("release:r".to_string(), done);

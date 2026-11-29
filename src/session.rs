@@ -748,6 +748,8 @@ pub struct Shared {
     /// In-process planner state by parent session: turn ends for the
     /// turn-end gate, child sessions and an active shutdown drain.
     pub planner_runtime: Mutex<HashMap<String, crate::planner_guard::SessionRuntime>>,
+    /// Turns held open until the network or a model is back.
+    pub pause: crate::pause::PauseState,
     /// Last downstream progress per router or delegate session id, for the
     /// stuck-turn watchdog and the folded-result settle
     /// (`crate::planner_watchdog`).
@@ -903,6 +905,7 @@ impl Shared {
             delegate_effort: Mutex::new(HashMap::new()),
             planner_deliveries: Mutex::default(),
             planner_runtime: Mutex::default(),
+            pause: crate::pause::PauseState::default(),
             turn_progress: Mutex::default(),
             planner_child_routes: Mutex::default(),
             planner_child_targets: Mutex::default(),
@@ -4484,8 +4487,9 @@ fn publish_session_activity(shared: &Arc<Shared>, router_sid: &str, busy: bool) 
     republish_session_title(shared, router_sid);
 }
 
-/// Re-send the title with the current busy state, e.g. after the pin moved.
-fn republish_session_title(shared: &Arc<Shared>, router_sid: &str) {
+/// Re-send the title with the current busy and paused state, e.g. after the
+/// pin moved. A held turn is busy: it continues by itself.
+pub(crate) fn republish_session_title(shared: &Arc<Shared>, router_sid: &str) {
     let busy = shared
         .with_session(router_sid, |s| s.activity_busy)
         .unwrap_or(false);
@@ -4493,7 +4497,11 @@ fn republish_session_title(shared: &Arc<Shared>, router_sid: &str) {
         return;
     };
     let mut meta = serde_json::Map::new();
-    meta.insert("routerAcp".into(), json!({ "busy": busy }));
+    let paused = shared.pause.published(router_sid);
+    meta.insert(
+        "routerAcp".into(),
+        json!({ "busy": busy || !paused.is_null(), "paused": paused }),
+    );
     let _ = cx.send_notification(SessionNotification::new(
         router_sid.to_string(),
         SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().title(title).meta(meta)),
@@ -5095,14 +5103,16 @@ async fn pin_session(
     let cwd_langs = cwd_language_fingerprint(&shared.rules, &cwd);
     let typed = shared
         .with_session(router_sid, |s| s.planner_command_text.take())
-        .flatten()
-        .map(|text| vec![ContentBlock::from(text)]);
-    let input = ClassifyInput::from_prompt(typed.as_deref().unwrap_or(prompt), cwd_langs);
+        .flatten();
+    let typed_blocks = typed.clone().map(|text| vec![ContentBlock::from(text)]);
+    let input = ClassifyInput::from_prompt(typed_blocks.as_deref().unwrap_or(prompt), cwd_langs);
     let profile = match shared.with_session(router_sid, |s| s.preclass_profile.clone()) {
         Some(Some(profile)) => profile,
         _ => classify(&shared.cfg.classifier, &shared.rules, &input).await,
     };
-    let mut required = shared.with_session(router_sid, |s| s.required_prompt_caps).unwrap_or_default();
+    let mut required = shared
+        .with_session(router_sid, |s| s.required_prompt_caps)
+        .unwrap_or_default();
     required.include(RequiredCaps::from_prompt(prompt));
     let excluded: Vec<CandidateId> = exclude.into_iter().cloned().collect();
     let RoutePlan {
@@ -5119,7 +5129,15 @@ async fn pin_session(
         &excluded,
         larger_context_than,
         false,
-    )?;
+    )
+    .inspect_err(|_| {
+        // A held turn routes again later, on the same typed text.
+        shared.with_session(router_sid, |s| {
+            if s.planner_command_text.is_none() {
+                s.planner_command_text = typed;
+            }
+        });
+    })?;
 
     note_pinned_versions(shared, router_sid, &mut ranked);
     pin_ranked(
@@ -5167,45 +5185,79 @@ pub(crate) struct ParentHandoffPlan {
 }
 
 pub(crate) async fn opened_session_effort(
-    shared: &Arc<Shared>, sid: &str, candidate: &CandidateId,
-    profile: &crate::classifier::TaskProfile, opened: &OpenedSession,
+    shared: &Arc<Shared>,
+    sid: &str,
+    candidate: &CandidateId,
+    profile: &crate::classifier::TaskProfile,
+    opened: &OpenedSession,
 ) -> Result<(Option<EffortLevel>, Option<EffortResolution>, bool), AcpError> {
     let explicit = shared.with_session(sid, |s| s.effort_request).flatten();
-    let requested = session_effort(&shared.cfg, explicit,
-        profile.effort.filter(|level| *level != EffortLevel::Auto));
+    let requested = session_effort(
+        &shared.cfg,
+        explicit,
+        profile.effort.filter(|level| *level != EffortLevel::Auto),
+    );
     let mut resolved = requested.map(|level| {
         let scores = shared.scores_for(sid, candidate);
-        if explicit.is_some() { scores.resolve_effort(level) }
-        else { scores.resolve_automatic_effort(level) }
+        if explicit.is_some() {
+            scores.resolve_effort(level)
+        } else {
+            scores.resolve_automatic_effort(level)
+        }
     });
     if let Some(resolution) = &mut resolved {
-        apply_native_effort(shared, candidate, &opened.conn, &opened.downstream_sid,
-            &opened.config_options, resolution, explicit.is_some()).await?;
+        apply_native_effort(
+            shared,
+            candidate,
+            &opened.conn,
+            &opened.downstream_sid,
+            &opened.config_options,
+            resolution,
+            explicit.is_some(),
+        )
+        .await?;
     }
     Ok((requested, resolved, explicit.is_some()))
 }
 
 /// Standby selection uses the normal route owner, without promoting a past
 /// automatic pin into a current explicit choice.
-pub(crate) async fn parent_handoff_plan(shared: &Arc<Shared>, sid: &str) -> Result<ParentHandoffPlan, AcpError> {
+pub(crate) async fn parent_handoff_plan(
+    shared: &Arc<Shared>,
+    sid: &str,
+) -> Result<ParentHandoffPlan, AcpError> {
     crate::auth::refresh_before_selection(shared).await;
     revive_dead_targets(shared).await;
-    let (profile, required) = shared.with_session(sid, |s| {
-        let profile = s.preclass_profile.clone().unwrap_or_else(|| crate::classifier::TaskProfile {
-            class: s.task_class.unwrap_or(TaskClass::CodingGeneral),
-            complexity: s.task_complexity,
-            languages: cwd_language_fingerprint(&shared.rules, &s.cwd),
-            effort: None,
-        });
-        (profile, s.required_prompt_caps)
-    }).ok_or_else(|| AcpError::invalid_params().data("parent session missing"))?;
+    let (profile, required) = shared
+        .with_session(sid, |s| {
+            let profile =
+                s.preclass_profile
+                    .clone()
+                    .unwrap_or_else(|| crate::classifier::TaskProfile {
+                        class: s.task_class.unwrap_or(TaskClass::CodingGeneral),
+                        complexity: s.task_complexity,
+                        languages: cwd_language_fingerprint(&shared.rules, &s.cwd),
+                        effort: None,
+                    });
+            (profile, s.required_prompt_caps)
+        })
+        .ok_or_else(|| AcpError::invalid_params().data("parent session missing"))?;
     let mut plan = plan_route(shared, sid, &profile, required, &[], None, true)?;
     note_pinned_versions(shared, sid, &mut plan.ranked);
-    let selected = plan.ranked.into_iter().next()
+    let selected = plan
+        .ranked
+        .into_iter()
+        .next()
         .ok_or_else(|| AcpError::internal_error().data("no parent handoff candidate"))?;
     Ok(ParentHandoffPlan {
-        effort: session_effort(&shared.cfg, shared.with_session(sid, |s| s.effort_request).flatten(), profile.effort.filter(|level| *level != EffortLevel::Auto)),
-        explicit_effort: shared.with_session(sid, |s| s.effort_request.is_some()).unwrap_or(false),
+        effort: session_effort(
+            &shared.cfg,
+            shared.with_session(sid, |s| s.effort_request).flatten(),
+            profile.effort.filter(|level| *level != EffortLevel::Auto),
+        ),
+        explicit_effort: shared
+            .with_session(sid, |s| s.effort_request.is_some())
+            .unwrap_or(false),
         user_pick: plan.picked.as_ref() == Some(&selected.candidate),
         candidate: selected.candidate,
         profile,
@@ -5257,7 +5309,10 @@ fn plan_route(
         .filter(|_| matches!(override_source, Some(OverrideSource::UserPick)))
         .or(resumed_pick);
     let (override_, override_source) = if fresh_parent {
-        (human_pick.clone(), human_pick.as_ref().map(|_| OverrideSource::UserPick))
+        (
+            human_pick.clone(),
+            human_pick.as_ref().map(|_| OverrideSource::UserPick),
+        )
     } else {
         (override_, override_source)
     };
@@ -5396,7 +5451,16 @@ fn plan_route(
     if let Some(min) = larger_context_than {
         pool = prefer_larger_context(shared, router_sid, pool, min);
     }
+    shared.pause.set_unroutable(router_sid, None);
     if pool.is_empty() {
+        // A capability or effort nothing offers is refused, never awaited.
+        if auto_effort.is_none() {
+            let reason = crate::pause::unroutable_reason(shared, |id| {
+                (!coordinator || shared.in_planning_pool(id) || picked.as_ref() == Some(id))
+                    && !is_excluded(id, &excluded_patterns)
+            });
+            shared.pause.set_unroutable(router_sid, reason);
+        }
         return Err(if coordinator {
             AcpError::internal_error().data(format!(
                 "coordinator session: no planning candidate is routeable; refusing to fall back \
@@ -5678,10 +5742,17 @@ async fn pin_ranked(
                     .scores_for(router_sid, &candidate)
                     .quality(profile.class);
                 let (requested_effort, resolved_effort, explicit_effort) =
-                    match opened_session_effort(shared, router_sid, &candidate, &profile, &opened).await {
+                    match opened_session_effort(shared, router_sid, &candidate, &profile, &opened)
+                        .await
+                    {
                         Ok(effort) => effort,
                         Err(err) => {
-                            cleanup_failed_session(shared, &opened.process_key, &opened.conn, &opened.downstream_sid);
+                            cleanup_failed_session(
+                                shared,
+                                &opened.process_key,
+                                &opened.conn,
+                                &opened.downstream_sid,
+                            );
                             crate::delegate_mcp::drop_parent_tokens(shared, router_sid);
                             return Err(err);
                         }
@@ -6323,7 +6394,9 @@ mod session_new_timeout_tests {
             "Internal error: \"session/new on claude@a/claude-opus-5-5 timed out\""
         ));
         assert!(!super::is_session_new_timeout("upstream request timed out"));
-        assert!(!super::is_session_new_timeout("session/new on claude@a/x failed"));
+        assert!(!super::is_session_new_timeout(
+            "session/new on claude@a/x failed"
+        ));
     }
 }
 
@@ -6650,25 +6723,33 @@ async fn wait_for_managed_backgrounds(
     // Lifecycle metadata only: never retain terminal commands, output or prompts.
     let record = |phase: &str, terminal: Option<&str>, wake: Option<&(String, bool)>| {
         let (owner_pid, owner_started_at_ms) = crate::planner_workflow::process_identity();
-        shared.state.lock().unwrap().log(router_sid, &crate::state::LogEntry {
-            kind: "managed_background_wait".into(),
-            role: "router".into(),
-            summary: phase.into(),
-            detail: Some(serde_json::json!({
-                "owner_pid": owner_pid, "owner_started_at_ms": owner_started_at_ms,
-                "wait_id": wait_id, "phase": phase, "terminals": terminal_ids,
-                "terminal": terminal, "wake": wake.map(|w| &w.0),
-                "ordinary": wake.is_some_and(|w| w.1),
-            })),
-            ..Default::default()
-        });
+        shared.state.lock().unwrap().log(
+            router_sid,
+            &crate::state::LogEntry {
+                kind: "managed_background_wait".into(),
+                role: "router".into(),
+                summary: phase.into(),
+                detail: Some(serde_json::json!({
+                    "owner_pid": owner_pid, "owner_started_at_ms": owner_started_at_ms,
+                    "wait_id": wait_id, "phase": phase, "terminals": terminal_ids,
+                    "terminal": terminal, "wake": wake.map(|w| &w.0),
+                    "ordinary": wake.is_some_and(|w| w.1),
+                })),
+                ..Default::default()
+            },
+        );
     };
     let upstream = match shared.upstream() {
         Some(upstream) => upstream,
         None => {
             record("unavailable", None, None);
-            shared.managed_backgrounds.lock().unwrap()
-                .entry(router_sid.to_string()).or_default().extend(terminal_ids);
+            shared
+                .managed_backgrounds
+                .lock()
+                .unwrap()
+                .entry(router_sid.to_string())
+                .or_default()
+                .extend(terminal_ids);
             return Err(AcpError::internal_error());
         }
     };
@@ -6767,8 +6848,13 @@ async fn wait_for_managed_backgrounds(
         Err(error) => {
             // A transport failure says nothing about the operation's lifetime.
             // Keep it owned so the next turn can collect it without restarting it.
-            shared.managed_backgrounds.lock().unwrap()
-                .entry(router_sid.to_string()).or_default().extend(terminal_ids.iter().cloned());
+            shared
+                .managed_backgrounds
+                .lock()
+                .unwrap()
+                .entry(router_sid.to_string())
+                .or_default()
+                .extend(terminal_ids.iter().cloned());
             record("unavailable", None, None);
             return Err(error);
         }
@@ -7063,11 +7149,13 @@ async fn run_primary_turn_inner(
     use crate::limits::{FailureClass, classify_failure};
 
     let added_caps = RequiredCaps::from_prompt(&req.prompt);
-    let changed = shared.with_session(&router_sid, |s| {
-        let previous = s.required_prompt_caps;
-        s.required_prompt_caps.include(added_caps);
-        previous != s.required_prompt_caps
-    }).unwrap_or(false);
+    let changed = shared
+        .with_session(&router_sid, |s| {
+            let previous = s.required_prompt_caps;
+            s.required_prompt_caps.include(added_caps);
+            previous != s.required_prompt_caps
+        })
+        .unwrap_or(false);
     if changed {
         crate::restoration::checkpoint(&shared, &router_sid)?;
     }
@@ -7178,7 +7266,13 @@ async fn run_primary_turn_inner(
     // Managed watcher completions are continuations of the same provider
     // attempt. Give them their own bounded budget so repeated CI waits do not
     // consume failover attempts or hold an upstream prompt forever.
-    'attempts: for _iteration in 1..=(max_iters + 20) {
+    // A hold (`crate::pause`) starts both budgets over: it waited, it did not fail.
+    let mut iteration = 0;
+    'attempts: loop {
+        iteration += 1;
+        if iteration > max_iters + 20 {
+            break;
+        }
         attempt += 1;
         let Some((process_key, down_sid, candidate)) = shared
             .with_session(&router_sid, |s| {
@@ -7334,11 +7428,9 @@ async fn run_primary_turn_inner(
             // Load only this session's own durable run: workers must not
             // inherit a parent's admitted scope. Reading at dispatch also
             // keeps a restored/switching adapter independent of bounded history.
-            if let Some(run) = crate::planner_workflow::load(&shared, &router_sid)
-                .map_err(|e| {
-                    AcpError::internal_error().data(format!("cannot load execution context: {e}"))
-                })?
-                && let Some(context) = crate::planner_workflow::execution_context_block(&run)
+            if let Some(run) = crate::planner_workflow::load(&shared, &router_sid).map_err(|e| {
+                AcpError::internal_error().data(format!("cannot load execution context: {e}"))
+            })? && let Some(context) = crate::planner_workflow::execution_context_block(&run)
             {
                 blocks.push(context);
             }
@@ -7581,6 +7673,24 @@ async fn run_primary_turn_inner(
                     return Err(AcpError::internal_error()
                         .data("Provider transport unavailable after HTTP retries"));
                 }
+                // An adapter that gave up on a lost request prints its error
+                // as the reply and ends the turn normally (2026-11-25).
+                let lost = shared.cfg.failover.pause
+                    && _llm_turn.lost_a_request(&shared)
+                    && shared
+                        .with_session(&router_sid, |s| {
+                            let from = s.turn_last_text_start;
+                            let start =
+                                from + crate::pause::transport_error_reply(&s.turn_output[from..])?;
+                            s.turn_output.truncate(start);
+                            Some(())
+                        })
+                        .flatten()
+                        .is_some();
+                if lost {
+                    return Err(AcpError::internal_error()
+                        .data("Provider transport unavailable: the request was lost"));
+                }
             }
             let auth_error = shared
                 .with_session(&router_sid, |s| {
@@ -7677,7 +7787,9 @@ async fn run_primary_turn_inner(
                         attempt = 0;
                         continue;
                     }
-                    Ok(Some(BackgroundWait::Steered(prompt) | BackgroundWait::Woken(prompt, _))) => {
+                    Ok(Some(
+                        BackgroundWait::Steered(prompt) | BackgroundWait::Woken(prompt, _),
+                    )) => {
                         background_completion = Some(prompt);
                         continuing = false;
                         attempt = 0;
@@ -7770,6 +7882,32 @@ async fn run_primary_turn_inner(
                 let local_failure = crate::limits::is_local_adapter_failure(
                     &crate::limits::error_text(&err).to_lowercase(),
                 );
+                // Waiting cures a provider, not a local adapter that keeps
+                // dying or a refusal a person must clear. Those keep the
+                // failover budget, so they end instead of being held forever.
+                let waiting_helps = !local_failure
+                    && !crate::limits::needs_a_person(
+                        &crate::limits::error_text(&err).to_lowercase(),
+                    );
+                // The network is gone: every model would fail the same way, so
+                // nothing is cordoned and nothing moves. The turn waits and
+                // continues on its own pin, outside the failover budget.
+                let transport = auth_rejected
+                    || (matches!(class, FailureClass::Outage) && !local_failure)
+                    || matches!(&unavailability, Some((crate::notice::Reason::Outage, _)));
+                if transport && !cancelled && crate::pause::confirm_offline(&shared).await {
+                    queue_held_text(&shared, &router_sid);
+                    if partial_work {
+                        continuing = true;
+                        record_interrupted_output(&shared, &router_sid, &candidate);
+                    }
+                    if !hold_offline(&shared, &router_sid, cancellation.as_ref()).await {
+                        return Ok(PromptResponse::new(StopReason::Cancelled));
+                    }
+                    attempt = 0;
+                    iteration = 0;
+                    continue;
+                }
                 let notice_reason = match (&unavailability, &class) {
                     (Some((kind, _)), _) => *kind,
                     _ if auth_rejected => crate::notice::Reason::SignIn,
@@ -7787,12 +7925,24 @@ async fn run_primary_turn_inner(
                 // must not fail over: it takes out the whole seat, and every
                 // other agent is still able to serve the turn.
 
+                // A cordoned seat leaves the pool, so moving off it can neither
+                // repeat nor loop: with pausing on it spends no attempt. Any
+                // number of seats can reach their caps under one turn.
+                let capped = shared.cfg.failover.pause
+                    && (matches!(class, FailureClass::RateLimited { .. })
+                        || matches!(
+                            notice_reason,
+                            crate::notice::Reason::AccountLimit | crate::notice::Reason::Reserve
+                        ));
+                if capped {
+                    iteration = iteration.min(1);
+                }
                 let can_fail_over = shared.cfg.failover.enabled
                     && !cancelled
                     && (already_unavailable
                         || auth_rejected
                         || !matches!(class, FailureClass::Other))
-                    && attempt < max_attempts;
+                    && (attempt < max_attempts || capped);
 
                 // "unavailable" misdescribes an overflow — the model answered,
                 // it just could not hold this turn.
@@ -7863,22 +8013,7 @@ async fn run_primary_turn_inner(
                     .any(|e| e.kind == "agent_response");
                 if partial_work {
                     continuing = true;
-                    let output = shared
-                        .with_session(&router_sid, |s| s.turn_output.clone())
-                        .unwrap_or_default();
-                    if !output.is_empty() {
-                        shared.state.lock().unwrap().log(
-                            &router_sid,
-                            &crate::state::LogEntry {
-                                kind: "agent_response".into(),
-                                role: "agent".into(),
-                                summary: output.clone(),
-                                detail: Some(serde_json::json!({"interrupted": true})),
-                                model: Some(candidate.to_string()),
-                                ..Default::default()
-                            },
-                        );
-                    }
+                    record_interrupted_output(&shared, &router_sid, &candidate);
                 }
                 if overflowed || had_prior_turn || continuing {
                     let mut framed = frame_lookup(&shared, &router_sid);
@@ -7989,6 +8124,7 @@ async fn run_primary_turn_inner(
                         let mut retry_error = pin_err;
                         let mut seen_available = HashSet::new();
                         let mut retry_mark = mark;
+                        let mut guard = begin_hold(&shared, &router_sid);
                         while let Some(until) = retry_wait_until(&shared, &candidate) {
                             if !wait_for_retry(
                                 &shared,
@@ -8019,7 +8155,13 @@ async fn run_primary_turn_inner(
                             )
                             .await
                             {
-                                Ok(PinOutcome::Pinned) => continue 'attempts,
+                                Ok(PinOutcome::Pinned) => {
+                                    if guard.is_some() && waiting_helps {
+                                        attempt = 0;
+                                        iteration = 0;
+                                    }
+                                    continue 'attempts;
+                                }
                                 Ok(PinOutcome::Cancelled) => {
                                     return Ok(PromptResponse::new(StopReason::Cancelled));
                                 }
@@ -8036,6 +8178,44 @@ async fn run_primary_turn_inner(
                             }
                         }
                         flush_pending_disclosure(&shared, &router_sid);
+                        // No cordon with a near end: hold for as long as it
+                        // takes, then let the selector choose.
+                        while let Some(held) =
+                            hold_unroutable(&shared, &router_sid, cancellation.as_ref(), &mut guard)
+                                .await
+                        {
+                            if !held {
+                                return Ok(PromptResponse::new(StopReason::Cancelled));
+                            }
+                            let retry_exclude =
+                                candidate_unavailable_reason(&shared, &candidate, false)
+                                    .is_some()
+                                    .then_some(&candidate);
+                            match pin_session(
+                                &shared,
+                                &router_sid,
+                                &req.prompt,
+                                cancellation.as_ref(),
+                                retry_exclude,
+                                true,
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(PinOutcome::Pinned) => {
+                                    end_hold(&shared, &router_sid, &mut guard);
+                                    if waiting_helps {
+                                        attempt = 0;
+                                        iteration = 0;
+                                    }
+                                    continue 'attempts;
+                                }
+                                Ok(PinOutcome::Cancelled) => {
+                                    return Ok(PromptResponse::new(StopReason::Cancelled));
+                                }
+                                Err(retry_err) => retry_error = retry_err,
+                            }
+                        }
                         return Err(retry_error);
                     }
                 }
@@ -8043,6 +8223,144 @@ async fn run_primary_turn_inner(
         }
     }
     Err(AcpError::internal_error().data("all failover attempts exhausted for this prompt"))
+}
+
+/// Keep what an interrupted turn already said, for the model that continues it.
+fn record_interrupted_output(shared: &Arc<Shared>, router_sid: &str, candidate: &CandidateId) {
+    let output = shared
+        .with_session(router_sid, |s| s.turn_output.clone())
+        .unwrap_or_default();
+    if output.is_empty() {
+        return;
+    }
+    shared.state.lock().unwrap().log(
+        router_sid,
+        &crate::state::LogEntry {
+            kind: "agent_response".into(),
+            role: "agent".into(),
+            summary: output,
+            detail: Some(serde_json::json!({"interrupted": true})),
+            model: Some(candidate.to_string()),
+            ..Default::default()
+        },
+    );
+}
+
+fn turn_stopped(
+    shared: &Shared,
+    router_sid: &str,
+    cancellation: Option<&RequestCancellation>,
+) -> bool {
+    cancellation.is_some_and(RequestCancellation::is_cancelled)
+        || shared
+            .with_session(router_sid, |s| s.cancelled)
+            .unwrap_or(true)
+}
+
+/// Hold a turn until the network is back. False when the client cancelled it.
+async fn hold_offline(
+    shared: &Arc<Shared>,
+    router_sid: &str,
+    cancellation: Option<&RequestCancellation>,
+) -> bool {
+    let started = std::time::Instant::now();
+    notify_user(
+        shared,
+        router_sid,
+        "router-acp · paused: offline; continuing when the network is back",
+    );
+    flush_pending_disclosure(shared, router_sid);
+    let online = crate::pause::until_online(shared, &[router_sid], &[], || {
+        turn_stopped(shared, router_sid, cancellation)
+    })
+    .await;
+    if online {
+        notify_user(
+            shared,
+            router_sid,
+            format!(
+                "router-acp · resumed after {}",
+                crate::limits::humanize(started.elapsed())
+            ),
+        );
+        flush_pending_disclosure(shared, router_sid);
+    }
+    online
+}
+
+/// Publish the hold a routing failure calls for, if pausing covers it.
+fn begin_hold(shared: &Arc<Shared>, router_sid: &str) -> Option<crate::pause::Guard> {
+    let reason = hold_reason(shared, router_sid)?;
+    Some(crate::pause::Guard::begin(shared, &[router_sid], reason))
+}
+
+/// Why no candidate is routeable for this session, when that ends by itself.
+/// A signed-out client is asked to sign in, unless a planner run is under way:
+/// there the work waits for the operator instead of failing.
+fn hold_reason(shared: &Arc<Shared>, router_sid: &str) -> Option<crate::pause::Reason> {
+    if !shared.cfg.failover.pause {
+        return None;
+    }
+    shared.pause.unroutable(router_sid).filter(|reason| {
+        *reason != crate::pause::Reason::SignedOut
+            || crate::planner_workflow::load(shared, router_sid)
+                .ok()
+                .flatten()
+                .is_some()
+    })
+}
+
+/// Wait until routing is worth another try. `None` when pausing does not cover
+/// the failure, `Some(false)` when the client cancelled.
+async fn hold_unroutable(
+    shared: &Arc<Shared>,
+    router_sid: &str,
+    cancellation: Option<&RequestCancellation>,
+    guard: &mut Option<crate::pause::Guard>,
+) -> Option<bool> {
+    let reason = hold_reason(shared, router_sid)?;
+    if guard.as_ref().is_none_or(|held| held.reason() != reason) {
+        *guard = Some(match guard.take() {
+            Some(held) => held.becomes(reason),
+            None => crate::pause::Guard::begin(shared, &[router_sid], reason),
+        });
+    }
+    let class = shared
+        .with_session(router_sid, |s| s.task_class)
+        .flatten()
+        .unwrap_or(TaskClass::CodingGeneral);
+    let held = guard.as_mut()?;
+    if held.announce() {
+        notify_user(
+            shared,
+            router_sid,
+            format!(
+                "router-acp · paused: {}; continuing when a model is available",
+                reason.label()
+            ),
+        );
+        flush_pending_disclosure(shared, router_sid);
+    }
+    Some(
+        crate::pause::until_routable(shared, held, class, || {
+            turn_stopped(shared, router_sid, cancellation)
+        })
+        .await,
+    )
+}
+
+fn end_hold(shared: &Arc<Shared>, router_sid: &str, guard: &mut Option<crate::pause::Guard>) {
+    if let Some(guard) = guard.take() {
+        notify_user(
+            shared,
+            router_sid,
+            format!(
+                "router-acp · resumed after {}",
+                crate::limits::humanize(guard.elapsed())
+            ),
+        );
+        drop(guard);
+    }
 }
 
 /// Label the lines queued since `mark` as one switch/failover notice from
@@ -8544,9 +8862,9 @@ fn first_matching_pattern_from_views<'a>(
     views: &'a [CandidateView],
     salt: u64,
 ) -> Option<&'a CandidateView> {
-    patterns.iter().find_map(|pat| {
-        first_match_view(views.iter().filter(|view| view_matches(pat, view)), salt)
-    })
+    patterns
+        .iter()
+        .find_map(|pat| first_match_view(views.iter().filter(|view| view_matches(pat, view)), salt))
 }
 
 /// Resolve a skill route's switch target under its configured selection
@@ -9025,16 +9343,17 @@ fn session_confidence(shared: &Arc<Shared>, router_sid: &str) -> f64 {
 /// For a planner parent whose current delegate token never connected (its
 /// provider session has no router tools), the best other eligible candidate.
 fn toolless_parent_target(shared: &Arc<Shared>, router_sid: &str) -> Option<CandidateId> {
-    let (planner, token, current, class, excluded, pending) = shared.with_session(router_sid, |s| {
-        (
-            s.strategy == StrategyKind::Planner,
-            s.delegate_token.clone(),
-            s.pin.as_ref().map(|p| p.candidate.clone()),
-            s.task_class.unwrap_or(TaskClass::CodingGeneral),
-            s.excluded.clone(),
-            s.pending_switch.is_some(),
-        )
-    })?;
+    let (planner, token, current, class, excluded, pending) =
+        shared.with_session(router_sid, |s| {
+            (
+                s.strategy == StrategyKind::Planner,
+                s.delegate_token.clone(),
+                s.pin.as_ref().map(|p| p.candidate.clone()),
+                s.task_class.unwrap_or(TaskClass::CodingGeneral),
+                s.excluded.clone(),
+                s.pending_switch.is_some(),
+            )
+        })?;
     let (token, current) = (token?, current?);
     {
         // Only where helpers demonstrably connect in this process (every live worker
@@ -9047,8 +9366,16 @@ fn toolless_parent_target(shared: &Arc<Shared>, router_sid: &str) -> Option<Cand
     shared
         .eligible_views(&RequiredCaps::default(), class)
         .into_iter()
-        .filter(|v| v.id != current && !view_excluded(v, &excluded) && !shared.coordinator_blocks(router_sid, &v.id))
-        .max_by(|a, b| a.quality.partial_cmp(&b.quality).unwrap_or(std::cmp::Ordering::Equal))
+        .filter(|v| {
+            v.id != current
+                && !view_excluded(v, &excluded)
+                && !shared.coordinator_blocks(router_sid, &v.id)
+        })
+        .max_by(|a, b| {
+            a.quality
+                .partial_cmp(&b.quality)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
         .map(|v| v.id)
 }
 
@@ -9309,7 +9636,8 @@ fn update_confidence_and_maybe_upgrade(
             }
             s.pending_switch = Some(SwitchRequest {
                 target: target.clone(),
-                reason: "re-open: this provider session never connected its router tools".to_string(),
+                reason: "re-open: this provider session never connected its router tools"
+                    .to_string(),
                 handoff: HandoffStyle::Full,
                 user_pick: false,
             });
@@ -10048,16 +10376,35 @@ async fn route_and_pin(
     req: PromptRequest,
     responder: Responder<PromptResponse>,
 ) -> Result<(), AcpError> {
-    let outcome = pin_session(
-        &shared,
-        &router_sid,
-        &req.prompt,
-        Some(&responder.cancellation()),
-        None,
-        false,
-        None,
-    )
-    .await;
+    let cancellation = responder.cancellation();
+    let mut guard = None;
+    let outcome = loop {
+        let outcome = pin_session(
+            &shared,
+            &router_sid,
+            &req.prompt,
+            Some(&cancellation),
+            None,
+            false,
+            None,
+        )
+        .await;
+        let Err(err) = outcome else {
+            break outcome;
+        };
+        if crate::pause::confirm_offline_after(&shared, &err).await {
+            if !hold_offline(&shared, &router_sid, Some(&cancellation)).await {
+                break Ok(PinOutcome::Cancelled);
+            }
+            continue;
+        }
+        match hold_unroutable(&shared, &router_sid, Some(&cancellation), &mut guard).await {
+            Some(true) => {}
+            Some(false) => break Ok(PinOutcome::Cancelled),
+            None => break Err(err),
+        }
+    };
+    end_hold(&shared, &router_sid, &mut guard);
     shared.with_session(&router_sid, |s| s.pinning = false);
     match outcome {
         Ok(PinOutcome::Pinned) => {
@@ -11824,7 +12171,8 @@ fn prepare_parent_prompt_inner(
                         .as_ref()
                         .and_then(crate::planner_workflow::continuation_brief);
                     if let Some(note) = note {
-                        req.prompt.push(ContentBlock::from(format!("[router-acp · {note}]")));
+                        req.prompt
+                            .push(ContentBlock::from(format!("[router-acp · {note}]")));
                     }
                     req.prompt.push(ContentBlock::from(format!(
                         "[router-acp · {summary}. Those works are now this run's. Follow the selected \
@@ -13043,7 +13391,10 @@ mod directive_tests {
             &pin,
             &CandidateId::new("claude", "claude-fable-5-2")
         ));
-        assert!(!names_pinned_model(&pin, &CandidateId::new("claude", "opus[1m]")));
+        assert!(!names_pinned_model(
+            &pin,
+            &CandidateId::new("claude", "opus[1m]")
+        ));
         assert!(!names_pinned_model(
             &pin,
             &CandidateId::new("codex", "claude-fable-5-2[1m]")

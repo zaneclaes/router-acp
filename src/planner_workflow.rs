@@ -241,6 +241,15 @@ pub struct WorkSpec {
     pub completion_contract_version: Option<u32>,
 }
 
+/// The release that still holds this work, if any. Disposed, abandoned and
+/// replaced rounds are history: they keep their receipts but hold nothing.
+fn active_membership<'a>(run: &'a PlannerRun, work_id: &str) -> Option<&'a str> {
+    run.releases
+        .iter()
+        .find(|(_, release)| release.active() && release.works.contains_key(work_id))
+        .map(|(id, _)| id.as_str())
+}
+
 fn validate_work_spec(work: &WorkSpec) -> Result<(), String> {
     if work
         .completion_contract_version
@@ -314,6 +323,11 @@ pub struct Reconciliation {
     /// of the release record that accepted the earlier revision.
     #[serde(default)]
     pub prior_completions: Vec<CompletionRecord>,
+    /// Production-passed releases (id -> released revision) whose revision this
+    /// work's reconciled source carries forward. Such a release may be disposed
+    /// without this work's integration receipt: the continuing work owns it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub released: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1714,8 +1728,57 @@ pub fn input_blocks(
     Ok((blocks, delivered))
 }
 
+/// Each action's accepted top-level fields: `?` optional, `[]` an array of
+/// strings, `{}` an object. `Operation` denies every other field, so the flat
+/// input schema alone cannot tell a caller which fields an action takes. A test
+/// compares these names with serde's own field lists.
+pub const ACTION_FIELDS: &[(&str, &str)] = &[
+    ("status", "offset?, work_id?, works_only?"),
+    ("admit", "key, work{}"),
+    ("reconcile", "key, work{}, source_revision, evidence[]"),
+    ("retire", "key, work_id, reason, evidence{}"),
+    ("artifact", "key, work_id, attempt_id, artifact{}"),
+    (
+        "review",
+        "key, work_id, revision, accepted, evidence[], corrections?",
+    ),
+    ("finished", "key, work_id, attempt_id, receipt{}"),
+    ("finalize", "key, work_id, receipt{}"),
+    ("integrate", "key, work_id, receipt{}"),
+    ("release", "key, release_id, checkpoint{}"),
+    ("disposition", "key, work_id, status, reason"),
+    ("acknowledge-input", "key, input_id, owner?"),
+    ("acknowledge-wake", "key, wake_id"),
+    ("hold", "key, plan_id, reason, detail"),
+    ("complete", "key, queue_evidence"),
+    ("record-continuation", "key, text"),
+];
+
+fn action_fields_text() -> String {
+    ACTION_FIELDS
+        .iter()
+        .map(|(action, fields)| format!("{action}({fields})"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The argument error names the fields the requested action takes, so a
+/// caller corrects the call once instead of guessing one field at a time.
+pub fn argument_error(arguments: &Value, error: &serde_json::Error) -> String {
+    let action = arguments.get("action").and_then(Value::as_str);
+    match ACTION_FIELDS.iter().find(|(name, _)| Some(*name) == action) {
+        Some((name, fields)) => format!(
+            "invalid planner_workflow arguments: {error}. `{name}` takes exactly: {fields} ([] array of strings, {{}} object, ? optional)"
+        ),
+        None => format!(
+            "invalid planner_workflow arguments: {error}. Fields by action: {}",
+            action_fields_text()
+        ),
+    }
+}
+
 pub fn tool_definition() -> Value {
-    json!({ "name": TOOL_NAME, "description": "Record durable planner work and revision-bound evidence. Parent actions include review, host-verified finalize, release checkpoints, integrate, disposition and complete. Workers report artifact/finished only for their assignment. Status accepts work_id for a compact targeted view. Works never own files: each worker reconciles its own branch with its base; ready_dependencies binds reviewed source SHAs, while dependencies requires integration. Artifact integration_requirements maps release-owned proof keys to recipes, all required at integration. Reconcile suspended recovery before retrying. Fill free slots with admissible independent work or record a supported hold; when the human has not authorized the work, hold `awaiting-human` with their quoted words instead of starting it. Every mutation requires a unique idempotency key. This tool never grants merge/deploy authority.",
+    json!({ "name": TOOL_NAME, "description": "Record durable planner work and revision-bound evidence. Parent actions include review, host-verified finalize, release checkpoints, integrate, disposition and complete. Workers report artifact/finished only for their assignment. Status accepts work_id for a compact targeted view. Works never own files: each worker reconciles its own branch with its base; ready_dependencies binds reviewed source SHAs, while dependencies requires integration. Artifact integration_requirements maps release-owned proof keys to recipes, all required at integration. Reconcile suspended recovery before retrying. Fill free slots with admissible independent work or record a supported hold; when the human has not authorized the work, hold `awaiting-human` with their quoted words instead of starting it. Every mutation requires a unique idempotency key. This tool never grants merge/deploy authority. Each action takes only its own fields ([] array of strings, {} object, ? optional): ".to_owned() + &action_fields_text(),
         "inputSchema": { "type": "object", "properties": {
             "action": {"type":"string", "enum":["status","admit","reconcile","retire","artifact","review","finished","finalize","integrate","release","disposition","acknowledge-input","acknowledge-wake","hold","complete","record-continuation"]},
             "source_revision":{"type":"string", "description":"Full preserved source commit, already carried in the assigned worktree HEAD. Reconcile requires the complete current WorkSpec and parent evidence; it never expands operator authorization."},
@@ -2002,16 +2065,24 @@ async fn operate_once(
                 return Err("retire requires a configured host to verify obsolete scope and parent takeover".into());
             }
             let work = run.works.get(&work_id).ok_or("unknown work identity")?;
-            if reason.trim().is_empty()
-                || evidence.is_empty()
-                || work.attempt.as_ref().is_some_and(|a| !a.ended)
-                || matches!(work.status, WorkStatus::Integrated | WorkStatus::Finished)
-                || run
-                    .releases
-                    .values()
-                    .any(|release| release.works.contains_key(&work_id))
-            {
-                return Err("retire requires an ended obsolete assignment, parent takeover evidence and no frozen release membership".into());
+            if reason.trim().is_empty() || evidence.is_empty() {
+                return Err("retire requires a reason and parent takeover evidence".into());
+            }
+            if work.attempt.as_ref().is_some_and(|a| !a.ended) {
+                return Err(
+                    "retire requires the obsolete assignment's attempt to end first".into(),
+                );
+            }
+            if matches!(work.status, WorkStatus::Integrated | WorkStatus::Finished) {
+                return Err(format!(
+                    "retire cannot dispose of {:?} work; its completion is already recorded",
+                    work.status
+                ));
+            }
+            if let Some(release) = active_membership(&run, &work_id) {
+                return Err(format!(
+                    "retire requires no active release membership; release {release} still carries {work_id}"
+                ));
             }
             let mut check = value.clone();
             check["assignment"] = serde_json::to_value(work).map_err(|e| e.to_string())?;
@@ -2096,15 +2167,32 @@ async fn operate_once(
             {
                 return Err("reconcile requires the owning attempt to stop first; never change a live worker's assignment".into());
             }
+            use crate::planner_release::Stage;
+            // (release id, still active, last stage, ever deployed to staging, revision)
             let memberships: Vec<_> = run
                 .releases
-                .values()
-                .filter_map(|release| {
-                    release
-                        .works
-                        .get(&work.work_id)
-                        .map(|revision| (release.stage(), revision))
+                .iter()
+                .filter_map(|(id, release)| {
+                    release.works.get(&work.work_id).map(|revision| {
+                        let deployed = release.checkpoints.iter().any(|checkpoint| {
+                            (Stage::StagingDeployed..=Stage::Disposed).contains(&checkpoint.stage)
+                        });
+                        (
+                            id.clone(),
+                            release.active(),
+                            release.stage(),
+                            deployed,
+                            revision.clone(),
+                        )
+                    })
                 })
+                .collect();
+            // A production-passed round awaiting disposition has shipped this work's
+            // revision; a work that continued past it carries that revision forward.
+            let shipped: BTreeMap<String, String> = memberships
+                .iter()
+                .filter(|(_, active, stage, _, _)| *active && *stage == Stage::ProductionPassed)
+                .map(|(id, _, _, _, revision)| (id.clone(), revision.clone()))
                 .collect();
             let historical_custody = !terminal_correction && !memberships.is_empty();
             if !terminal_correction
@@ -2114,78 +2202,117 @@ async fn operate_once(
                         | WorkStatus::Integrated
                         | WorkStatus::Watching
                         | WorkStatus::Retired
-                ) || memberships.iter().any(|(stage, _)| {
-                    !matches!(
-                        stage,
-                        crate::planner_release::Stage::Disposed
-                            | crate::planner_release::Stage::Abandoned
-                    )
-                }))
+                ) || memberships
+                    .iter()
+                    .any(|(_, active, stage, _, _)| *active && *stage != Stage::ProductionPassed))
             {
                 return Err("reconcile cannot rewrite finished work or a frozen release; use its owning repair".into());
             }
+            let artifact_revision = existing
+                .artifact
+                .as_ref()
+                .map(|artifact| &artifact.revision);
+            let pinned_source = existing.reconciliation.source_revision.as_ref();
+            // The worker asked for a corrected brief; only that request may
+            // re-scope released work, and never onto another guide.
+            let rescoping_requested = existing.handoff.as_ref().is_some_and(|handoff| {
+                matches!(
+                    handoff.kind.as_str(),
+                    "ownership_requested" | "reassignment_required"
+                )
+            }) && work.external_id == existing.spec.external_id;
             if historical_custody {
-                if work != existing.spec || !existing.attempt.as_ref().is_some_and(|a| a.ended) {
-                    return Err("historical release custody requires the unchanged assignment and an ended attempt".into());
-                }
-                let artifact_revision = existing
-                    .artifact
-                    .as_ref()
-                    .map(|artifact| &artifact.revision);
-                let pinned_source = existing.reconciliation.source_revision.as_ref();
-                let older_artifact = artifact_revision
-                    .zip(pinned_source)
-                    .filter(|(artifact, pinned)| artifact != pinned)
-                    .map(|(artifact, _)| artifact);
-                // A preserved source pin can supersede a historical artifact,
-                // but cannot arbitrate between two claims to current custody.
-                if older_artifact.is_some_and(|artifact| {
-                    !memberships
-                        .iter()
-                        .any(|(_, revision)| *revision == artifact)
-                }) {
-                    return Err(
-                        "historical release custody has conflicting artifact and source revisions"
-                            .into(),
-                    );
-                }
-                let recorded_source = pinned_source.or(artifact_revision);
-                if !recorded_source.map_or_else(
-                    || {
-                        memberships
-                            .iter()
-                            .all(|(_, revision)| *revision == &source_revision)
-                    },
-                    |revision| revision == &source_revision,
-                ) {
-                    return Err(
-                        "historical release custody requires the exact preserved source revision"
-                            .into(),
-                    );
+                if (work != existing.spec && !rescoping_requested)
+                    || !existing.attempt.as_ref().is_some_and(|a| a.ended)
+                {
+                    return Err("historical release custody requires the unchanged assignment (or the corrected scope a reassignment request asked for) and an ended attempt".into());
                 }
                 let workspace = existing
                     .workspace
                     .as_ref()
                     .ok_or("historical release custody requires the existing worktree")?;
                 workspace_available(workspace)?;
-                verify_pushed_revision(&workspace.path, &source_revision).await?;
-                if let Some(artifact) = older_artifact {
-                    verify_source_revision(&workspace.path, artifact)
-                        .await
-                        .map_err(|_| {
-                            "historical release custody would drop the released artifact revision"
-                                .to_string()
-                        })?;
+                let path = workspace.path.clone();
+                verify_pushed_revision(&path, &source_revision).await?;
+                // An artifact the worker built on its pinned source is the newer
+                // custody head, not a competing claim (Chordzy 2026-11-28:
+                // affiliate-v3 and music-styles-v3 could never be handed back).
+                let artifact_is_newer = match (artifact_revision, pinned_source) {
+                    (Some(artifact), Some(pinned)) => {
+                        artifact == pinned || is_ancestor(&path, pinned, artifact).await
+                    }
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+                let older_artifact = artifact_revision.filter(|_| !artifact_is_newer);
+                // A preserved source pin can supersede a historical artifact,
+                // but cannot arbitrate between two claims to current custody.
+                if older_artifact.is_some_and(|artifact| {
+                    !memberships
+                        .iter()
+                        .any(|(_, _, _, _, revision)| revision == artifact)
+                }) {
+                    return Err(
+                        "historical release custody has conflicting artifact and source revisions"
+                            .into(),
+                    );
+                }
+                let recorded_source = if artifact_is_newer {
+                    artifact_revision
+                } else {
+                    pinned_source.or(artifact_revision)
+                };
+                // The pushed tip may move forward from recorded custody. It may
+                // drop recorded custody only when no round ever deployed it.
+                let deployed = memberships.iter().any(|(_, _, _, deployed, _)| *deployed);
+                let carried = match recorded_source {
+                    Some(recorded) => {
+                        recorded == &source_revision
+                            || is_ancestor(&path, recorded, &source_revision).await
+                    }
+                    None => {
+                        let mut all = true;
+                        for (_, _, _, _, revision) in &memberships {
+                            all &= revision == &source_revision
+                                || is_ancestor(&path, revision, &source_revision).await;
+                        }
+                        all
+                    }
+                };
+                if !carried && deployed {
+                    return Err(
+                        "historical release custody requires the preserved source revision or a pushed descendant; a deployed revision cannot be rewound"
+                            .into(),
+                    );
+                }
+                if let Some(artifact) = older_artifact.filter(|_| deployed) {
+                    verify_source_revision(&path, artifact).await.map_err(|_| {
+                        "historical release custody would drop the released artifact revision"
+                            .to_string()
+                    })?;
+                }
+                for revision in shipped.values() {
+                    verify_source_revision(&path, revision).await.map_err(|_| {
+                        "reconciled source must carry its production-passed release revision"
+                            .to_string()
+                    })?;
                 }
             }
+            // A new pushed source answers the request; unchanged custody does not.
+            // Without recorded custody the stopped HEAD is the custody, so only a
+            // move away from a recorded revision counts as new source.
+            let new_source = (pinned_source.is_some() || artifact_revision.is_some())
+                && pinned_source != Some(&source_revision)
+                && artifact_revision != Some(&source_revision);
             if existing.handoff.as_ref().is_some_and(|handoff| {
                 matches!(
                     handoff.kind.as_str(),
                     "ownership_requested" | "reassignment_required"
                 )
             }) && work == existing.spec
+                && !new_source
             {
-                return Err("resolve the ownership/reassignment request with a corrected scope or source ownership in WorkSpec; unchanged custody evidence cannot resolve it".into());
+                return Err("resolve the ownership/reassignment request with a corrected scope, source ownership in WorkSpec or a new pushed source revision; unchanged custody evidence cannot resolve it".into());
             }
             // An allocator refusal can leave an admitted identity without a workspace.
             // Validate the corrected brief first, then retry its supported allocator;
@@ -2247,6 +2374,7 @@ async fn operate_once(
             current.reconciliation.required = false;
             current.reconciliation.source_revision = Some(source_revision);
             current.reconciliation.evidence = evidence;
+            current.reconciliation.released.extend(shipped);
             // Fence the prior child and its obsolete briefing. A fresh attempt receives the current spec.
             current.attempt = None;
             current.handoff = None;
@@ -3111,6 +3239,12 @@ pub(crate) fn mark_reconciliation_required(work: &mut Work) {
     {
         work.reconciliation.required = true;
     }
+}
+
+async fn is_ancestor(path: &Path, ancestor: &str, descendant: &str) -> bool {
+    git(path, &["merge-base", "--is-ancestor", ancestor, descendant])
+        .await
+        .is_ok()
 }
 
 async fn verify_source_revision(path: &Path, revision: &str) -> Result<(), String> {

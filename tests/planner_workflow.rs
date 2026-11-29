@@ -169,33 +169,59 @@ async fn explicit_entrypoint_scope_survives_parent_and_worker_role_mappings() {
         git(&f.repo, &["add", ".agents"]);
         git(&f.repo, &["commit", "--quiet", "-m", "repository workflow"]);
 
-        let mut request = input_request(Some("explicit-contract"), "/implement plans/one.md", false);
+        let mut request =
+            input_request(Some("explicit-contract"), "/implement plans/one.md", false);
         planner_workflow::user_command(&f.shared, SID, &mut request).unwrap();
-        let parent = request.prompt.iter().filter_map(|block| match block {
-            ContentBlock::Text(text) => Some(text.text.as_str()),
-            _ => None,
-        }).collect::<Vec<_>>().join("\n");
+        let parent = request
+            .prompt
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(parent.contains("[router-acp planner role: select-plan]"));
         assert!(!parent.contains("[router-acp planner role: implement-work]"));
         assert_eq!(parent.matches(duty).count(), 1, "parent mapping: {mapping}");
-        assert_eq!(parent.matches(restriction).count(), 1, "parent mapping: {mapping}");
+        assert_eq!(
+            parent.matches(restriction).count(),
+            1,
+            "parent mapping: {mapping}"
+        );
         let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
         let recorded: router_acp::planner_skills::ResolvedSkill =
             serde_json::from_str(&run.receipts["entrypoint:explicit-contract"]).unwrap();
-        assert_eq!(recorded.source, file.canonicalize().unwrap().to_string_lossy());
+        assert_eq!(
+            recorded.source,
+            file.canonicalize().unwrap().to_string_lossy()
+        );
         assert_eq!(recorded.text, contract);
 
-        planner_workflow::operate(&f.shared, SID, None, Operation::Admit {
-            key: "admit-one".into(), work: work("work-one"),
-        }).await.unwrap();
+        planner_workflow::operate(
+            &f.shared,
+            SID,
+            None,
+            Operation::Admit {
+                key: "admit-one".into(),
+                work: work("work-one"),
+            },
+        )
+        .await
+        .unwrap();
         let (identity, _, _, worker) = planner_workflow::begin_work(&f.shared, SID, "work-one")
-            .await.unwrap();
+            .await
+            .unwrap();
         assert_eq!(identity.work_id, "work-one");
         assert!(worker.contains("[router-acp planner role: implement-work]"));
         assert!(!worker.contains("[router-acp planner role: select-plan]"));
         assert!(worker.contains("work_id: work-one"));
         assert_eq!(worker.matches(duty).count(), 1, "worker mapping: {mapping}");
-        assert_eq!(worker.matches(restriction).count(), 1, "worker mapping: {mapping}");
+        assert_eq!(
+            worker.matches(restriction).count(),
+            1,
+            "worker mapping: {mapping}"
+        );
     }
 }
 
@@ -215,27 +241,61 @@ async fn changed_entrypoint_content_is_not_hidden_by_a_same_path_role_snapshot()
         std::fs::write(&file, "Original workflow: inspect the assigned source.").unwrap();
         let mut original = input_request(Some("a-original"), "/implement inspect", false);
         planner_workflow::user_command(&f.shared, SID, &mut original).unwrap();
-        let policy = planner_workflow::load(&f.shared, SID).unwrap().unwrap().policy;
+        let policy = planner_workflow::load(&f.shared, SID)
+            .unwrap()
+            .unwrap()
+            .policy;
 
         let current = "Current workflow restriction: local validation only; no publication.";
         std::fs::write(&file, current).unwrap();
         git(&f.repo, &["add", ".agents"]);
-        git(&f.repo, &["commit", "--quiet", "-m", "narrow repository workflow"]);
+        git(
+            &f.repo,
+            &["commit", "--quiet", "-m", "narrow repository workflow"],
+        );
         let mut request = input_request(Some("z-current"), "/implement local validation", false);
         planner_workflow::user_command(&f.shared, SID, &mut request).unwrap();
-        let parent = request.prompt.iter().filter_map(|block| match block {
-            ContentBlock::Text(text) => Some(text.text.as_str()),
-            _ => None,
-        }).collect::<Vec<_>>().join("\n");
-        assert_eq!(parent.matches(current).count(), 1, "current contract on parent: {mapping}");
-        assert_eq!(planner_workflow::load(&f.shared, SID).unwrap().unwrap().policy, policy,
-            "an invocation does not silently replace the durable role snapshot");
-        planner_workflow::operate(&f.shared, SID, None, Operation::Admit {
-            key: "admit-narrow".into(), work: work("narrow"),
-        }).await.unwrap();
+        let parent = request
+            .prompt
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            parent.matches(current).count(),
+            1,
+            "current contract on parent: {mapping}"
+        );
+        assert_eq!(
+            planner_workflow::load(&f.shared, SID)
+                .unwrap()
+                .unwrap()
+                .policy,
+            policy,
+            "an invocation does not silently replace the durable role snapshot"
+        );
+        planner_workflow::operate(
+            &f.shared,
+            SID,
+            None,
+            Operation::Admit {
+                key: "admit-narrow".into(),
+                work: work("narrow"),
+            },
+        )
+        .await
+        .unwrap();
         let (_, _, _, worker) = planner_workflow::begin_work(&f.shared, SID, "narrow")
-            .await.unwrap();
-        assert_eq!(worker.matches(current).count(), 1, "current contract on worker: {mapping}");
+            .await
+            .unwrap();
+        assert_eq!(
+            worker.matches(current).count(),
+            1,
+            "current contract on worker: {mapping}"
+        );
     }
 }
 
@@ -286,7 +346,8 @@ async fn status_execution_context_is_unpaginated_and_requires_human_admission() 
             &f.shared,
             SID,
             None,
-            Operation::Status { works_only: false,
+            Operation::Status {
+                works_only: false,
                 offset: 1000,
                 work_id: None,
             },
@@ -309,26 +370,53 @@ async fn status_execution_context_is_unpaginated_and_requires_human_admission() 
 async fn execution_context_distinguishes_resumed_run_from_shutdown_checkpoint() {
     let f = fixture(|_| {});
     let mut start = PromptRequest::new(SID, vec![ContentBlock::from("/implement")]);
-    assert!(planner_workflow::user_command(&f.shared, SID, &mut start).unwrap().is_some());
+    assert!(
+        planner_workflow::user_command(&f.shared, SID, &mut start)
+            .unwrap()
+            .is_some()
+    );
     planner_workflow::mutate(&f.shared, SID, |run| {
         run.status = RunStatus::Paused;
         run.checkpoint = Some(planner_workflow::CheckpointReceipt {
-            event: "shutdown".into(), run_revision: run.revision, saved_at_ms: 1234,
+            event: "shutdown".into(),
+            run_revision: run.revision,
+            saved_at_ms: 1234,
         });
         Ok(())
-    }).unwrap();
+    })
+    .unwrap();
     let paused = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
-    let read = || planner_workflow::operate(&f.shared, SID, None,
-        Operation::Status { works_only: false, offset: 0, work_id: None });
+    let read = || {
+        planner_workflow::operate(
+            &f.shared,
+            SID,
+            None,
+            Operation::Status {
+                works_only: false,
+                offset: 0,
+                work_id: None,
+            },
+        )
+    };
     let before: serde_json::Value = serde_json::from_str(&read().await.unwrap()).unwrap();
     assert_eq!(before["execution"]["run_status"], "paused");
     let mut resume = PromptRequest::new(SID, vec![ContentBlock::from("/implement")]);
-    assert!(planner_workflow::user_command(&f.shared, SID, &mut resume).unwrap().is_some());
+    assert!(
+        planner_workflow::user_command(&f.shared, SID, &mut resume)
+            .unwrap()
+            .is_some()
+    );
     let after: serde_json::Value = serde_json::from_str(&read().await.unwrap()).unwrap();
     assert_eq!(after["execution"]["run_status"], "running");
     assert!(after["execution"]["run_revision"].as_u64().unwrap() > paused.revision);
-    assert_ne!(after["execution"]["input_id"], before["execution"]["input_id"]);
-    assert_eq!(after["execution"]["last_checkpoint"], before["execution"]["last_checkpoint"]);
+    assert_ne!(
+        after["execution"]["input_id"],
+        before["execution"]["input_id"]
+    );
+    assert_eq!(
+        after["execution"]["last_checkpoint"],
+        before["execution"]["last_checkpoint"]
+    );
     assert_eq!(after["execution"]["last_checkpoint"]["event"], "shutdown");
     assert_eq!(after["execution"]["last_checkpoint"]["saved_at_ms"], 1234);
 }
@@ -2108,6 +2196,82 @@ fn planner_status_schema_advertises_offset() {
     );
 }
 
+/// The published per-action fields must be exactly the fields serde accepts:
+/// serde's unknown-field error lists every field of the variant.
+#[test]
+fn planner_action_fields_match_the_operation_variants() {
+    let schema = planner_workflow::tool_definition();
+    let actions: Vec<&str> = schema["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let published: Vec<&str> = planner_workflow::ACTION_FIELDS
+        .iter()
+        .map(|(a, _)| *a)
+        .collect();
+    assert_eq!(
+        published, actions,
+        "every advertised action has one field signature"
+    );
+    for (action, fields) in planner_workflow::ACTION_FIELDS {
+        let error = serde_json::from_value::<Operation>(json!({"action": action, "zz_unknown": 1}))
+            .unwrap_err()
+            .to_string();
+        let expected = error
+            .split_once("expected")
+            .map(|(_, rest)| rest)
+            .unwrap_or_default();
+        let mut accepted: Vec<&str> = expected.split('`').skip(1).step_by(2).collect();
+        let mut signature: Vec<&str> = fields
+            .split(", ")
+            .map(|f| f.trim_end_matches(['?', '[', ']', '{', '}']))
+            .collect();
+        accepted.sort_unstable();
+        signature.sort_unstable();
+        assert_eq!(signature, accepted, "{action}: {error}");
+        assert!(
+            schema["description"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{action}({fields})")),
+            "the description publishes {action}"
+        );
+    }
+}
+
+#[test]
+fn planner_argument_errors_name_the_actions_fields() {
+    // The live parent's most frequent rejections: an extra field on
+    // acknowledge-wake and a retire with array evidence.
+    for (arguments, signature) in [
+        (
+            json!({"action": "acknowledge-wake", "key": "k", "wake_id": "w", "detail": "seen"}),
+            "`acknowledge-wake` takes exactly: key, wake_id",
+        ),
+        (
+            json!({"action": "retire", "key": "k", "work_id": "w", "reason": "r", "evidence": ["x"]}),
+            "`retire` takes exactly: key, work_id, reason, evidence{}",
+        ),
+    ] {
+        let error = serde_json::from_value::<Operation>(arguments.clone()).unwrap_err();
+        let text = planner_workflow::argument_error(&arguments, &error);
+        assert!(
+            text.starts_with("invalid planner_workflow arguments: "),
+            "{text}"
+        );
+        assert!(text.contains(signature), "{text}");
+    }
+    let arguments = json!({"action": "promote"});
+    let error = serde_json::from_value::<Operation>(arguments.clone()).unwrap_err();
+    let text = planner_workflow::argument_error(&arguments, &error);
+    assert!(
+        text.contains("review(key, work_id, revision, accepted, evidence[], corrections?)"),
+        "{text}"
+    );
+}
+
 #[tokio::test]
 async fn required_checks_and_missing_evidence_block_acceptance_and_integration() {
     let fixture = fixture(|_| {});
@@ -3502,7 +3666,8 @@ async fn repair_dispatch_discovers_related_accepted_source_without_selecting_it(
             &f.shared,
             SID,
             Some(&actor),
-            Operation::Status { works_only: false,
+            Operation::Status {
+                works_only: false,
                 offset: 0,
                 work_id: Some("repair".into()),
             },
@@ -3517,7 +3682,8 @@ async fn repair_dispatch_discovers_related_accepted_source_without_selecting_it(
             &f.shared,
             SID,
             None,
-            Operation::Status { works_only: false,
+            Operation::Status {
+                works_only: false,
                 offset: 0,
                 work_id: None,
             },
@@ -3564,7 +3730,8 @@ async fn repair_dispatch_discovers_related_accepted_source_without_selecting_it(
 #[tokio::test]
 async fn an_attempt_that_handed_off_reads_as_that_handoff() {
     let fixture = fixture(|_| {});
-    let query = || Operation::Status { works_only: false,
+    let query = || Operation::Status {
+        works_only: false,
         offset: 0,
         work_id: Some("work-1".into()),
     };
@@ -3607,7 +3774,8 @@ async fn an_attempt_that_handed_off_reads_as_that_handoff() {
             &fixture.shared,
             SID,
             None,
-            Operation::Status { works_only: false,
+            Operation::Status {
+                works_only: false,
                 offset: 0,
                 work_id: None,
             },
@@ -4811,7 +4979,8 @@ async fn stale_dormant_recovery_is_hidden_without_hiding_changed_prerequisites()
             shared,
             SID,
             None,
-            Operation::Status { works_only: false,
+            Operation::Status {
+                works_only: false,
                 offset: 0,
                 work_id: None,
             },
@@ -5086,7 +5255,8 @@ async fn idle_parent_below_its_limit_gets_capacity_wakes_that_never_give_up() {
             shared,
             SID,
             None,
-            Operation::Status { works_only: false,
+            Operation::Status {
+                works_only: false,
                 offset: 0,
                 work_id: None,
             },
@@ -6010,7 +6180,8 @@ async fn targeted_status_keeps_worker_visibility_and_reports_outstanding_integra
     let shared = &fixture.shared;
     finished_work(shared).await;
     admit(shared, work("work-2"));
-    let query = |id: &str| Operation::Status { works_only: false,
+    let query = |id: &str| Operation::Status {
+        works_only: false,
         offset: 0,
         work_id: Some(id.into()),
     };
@@ -6040,33 +6211,51 @@ async fn targeted_status_keeps_worker_visibility_and_reports_outstanding_integra
     for n in 3..=40 {
         admit(shared, work(&format!("work-{n}")));
     }
-    let expected: std::collections::BTreeSet<_> =
-        (1..=40).map(|n| format!("work-{n}")).collect();
+    let expected: std::collections::BTreeSet<_> = (1..=40).map(|n| format!("work-{n}")).collect();
     let mut seen = std::collections::BTreeSet::new();
     let mut offset = 0;
     loop {
         let query = serde_json::from_value(serde_json::json!({
             "action": "status", "works_only": true, "offset": offset
-        })).unwrap();
+        }))
+        .unwrap();
         let page: serde_json::Value = serde_json::from_str(
-            &planner_workflow::operate(shared, SID, None, query).await.unwrap()
-        ).unwrap();
+            &planner_workflow::operate(shared, SID, None, query)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         for field in ["inputs", "wakes", "capacity", "releases", "checkpoint"] {
-            assert!(page.get(field).is_none(), "work census repeated {field} history");
+            assert!(
+                page.get(field).is_none(),
+                "work census repeated {field} history"
+            );
         }
         for row in page["works"].as_array().unwrap() {
             assert!(seen.insert(row["work_id"].as_str().unwrap().to_string()));
         }
-        let Some(next) = page["next_offset"].as_u64() else { break; };
+        let Some(next) = page["next_offset"].as_u64() else {
+            break;
+        };
         assert!(next > offset && next < expected.len() as u64);
         offset = next;
     }
     assert_eq!(seen, expected);
     let restricted: serde_json::Value = serde_json::from_str(
-        &planner_workflow::operate(shared, SID, Some(&identity), Operation::Status {
-            offset: 0, work_id: None, works_only: true,
-        }).await.unwrap()
-    ).unwrap();
+        &planner_workflow::operate(
+            shared,
+            SID,
+            Some(&identity),
+            Operation::Status {
+                offset: 0,
+                work_id: None,
+                works_only: true,
+            },
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
     assert_eq!(restricted["matched_works"], 1);
     assert_eq!(restricted["works"][0]["work_id"], "work-2");
     assert!(restricted["next_offset"].is_null());
@@ -7437,7 +7626,8 @@ async fn resume_note_is_stored_with_the_run_and_carried_by_adoption() {
             &f.shared,
             SID,
             None,
-            Operation::Status { works_only: false,
+            Operation::Status {
+                works_only: false,
                 offset: 0,
                 work_id: None,
             },
@@ -7913,6 +8103,15 @@ async fn historical_release_membership_allows_only_exact_ended_custody_reconcili
         })
         .unwrap();
     }
+    // A failed round that another round replaced is history, so it stays in
+    // place for the reconciliation below.
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        let mut replaced = release(Stage::Failed, &released);
+        replaced.superseded_by = Some("abandoned".into());
+        run.releases.insert("replaced".into(), replaced);
+        Ok(())
+    })
+    .unwrap();
 
     let mut changed_spec = spec.clone();
     changed_spec.scope.push_str("; additional work");
@@ -7929,8 +8128,11 @@ async fn historical_release_membership_allows_only_exact_ended_custody_reconcili
     );
     std::fs::remove_file(path.join("uncommitted.txt")).unwrap();
 
+    // A sibling of the preserved source drops it. The rounds deployed it, so
+    // the pushed tip may move forward from it but never rewind past it.
+    git(path, &["reset", "--hard", &released]);
     let changed_source = commit("different revision");
-    // Advance the real remote through a different checkout. The worktree's
+    // Move the real remote through a different checkout. The worktree's
     // tracking ref still shows the original push.
     git(
         &f.repo,
@@ -7938,12 +8140,18 @@ async fn historical_release_membership_allows_only_exact_ended_custody_reconcili
     );
     git(
         &f.repo,
-        &["push", "--quiet", "origin", &format!("FETCH_HEAD:{branch}")],
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("+FETCH_HEAD:{branch}"),
+        ],
     );
     assert!(
         reconcile("changed-source", spec.clone(), changed_source.clone())
             .await
-            .is_err()
+            .unwrap_err()
+            .contains("cannot be rewound")
     );
     git(path, &["reset", "--hard", &source]);
     assert!(
@@ -8022,6 +8230,289 @@ async fn historical_release_membership_allows_only_exact_ended_custody_reconcili
     );
 }
 
+/// Chordzy 2026-11-28: five ended works could not be handed back. A worker's
+/// artifact built on its pin read as a competing claim, a branch that moved
+/// past recorded custody read as drift, a reassignment request answered with
+/// a new pushed source was refused, and a production-passed round held its
+/// continuing work frozen while its disposition waited on that same work.
+#[tokio::test]
+async fn historical_custody_moves_forward_rewinds_only_undeployed_and_releases_shipped_rounds() {
+    use router_acp::planner_release::{Checkpoint, Release, Stage};
+
+    let f = fixture(|_| {});
+    let spec = work("custody-forward");
+    admit(&f.shared, spec.clone());
+    let (attempt, workspace, _, _) = planner_workflow::begin_work(&f.shared, SID, &spec.work_id)
+        .await
+        .unwrap();
+    planner_workflow::attempt_ended(&f.shared, SID, &attempt, None, "interrupted".into(), false)
+        .unwrap();
+    let path = &workspace.path;
+    let branch = git(path, &["symbolic-ref", "HEAD"]);
+    let commit = |message: &str| {
+        git(
+            path,
+            &[
+                "-c",
+                "user.name=Planner Test",
+                "-c",
+                "user.email=planner-test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                message,
+            ],
+        );
+        current_revision(path)
+    };
+    let push = || {
+        git(
+            path,
+            &[
+                "push",
+                "--quiet",
+                "--force",
+                "origin",
+                &format!("HEAD:{branch}"),
+            ],
+        );
+    };
+    let release = |stages: &[Stage], revision: &str| {
+        let works = BTreeMap::from([(spec.work_id.clone(), revision.to_owned())]);
+        Release {
+            candidate: revision.into(),
+            works: works.clone(),
+            checkpoints: stages
+                .iter()
+                .map(|stage| Checkpoint {
+                    stage: *stage,
+                    revision: revision.into(),
+                    works: works.clone(),
+                    replaces: None,
+                    evidence: BTreeMap::from([("fixture".into(), "release-receipt.md".into())]),
+                })
+                .collect(),
+            superseded_by: None,
+        }
+    };
+    let reconcile = |key: &str, source_revision: String| {
+        planner_workflow::operate(
+            &f.shared,
+            SID,
+            None,
+            Operation::Reconcile {
+                key: key.into(),
+                work: spec.clone(),
+                source_revision,
+                evidence: vec!["preserved-source.md".into()],
+            },
+        )
+    };
+    let ended_attempt = planner_workflow::load(&f.shared, SID)
+        .unwrap()
+        .unwrap()
+        .works[&spec.work_id]
+        .attempt
+        .clone();
+    assert!(ended_attempt.as_ref().is_some_and(|attempt| attempt.ended));
+    let base = current_revision(path);
+    let pinned = commit("pinned source");
+    let accepted = commit("accepted artifact on the pin");
+    let docs = commit("docs-only commit past the accepted artifact");
+    push();
+    let set_custody = |artifact_revision: &str, handoff: Option<&str>| {
+        planner_workflow::mutate(&f.shared, SID, |run| {
+            let work = run.works.get_mut(&spec.work_id).unwrap();
+            work.artifact = Some(artifact(artifact_revision));
+            work.reconciliation.source_revision = Some(pinned.clone());
+            work.reconciliation.required = true;
+            work.status = WorkStatus::Interrupted;
+            work.attempt = ended_attempt.clone();
+            work.handoff = handoff.map(|kind| router_acp::delegate_hook::Handoff {
+                kind: kind.into(),
+                message: "the worker cannot continue on the recorded source".into(),
+            });
+            Ok(())
+        })
+        .unwrap();
+    };
+
+    // Abandoned rounds selected the pin; the worker's newer artifact and a
+    // later docs commit carry it, so the pushed tip moves custody forward.
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        run.releases.insert(
+            "abandoned".into(),
+            release(&[Stage::Selected, Stage::Abandoned], &pinned),
+        );
+        Ok(())
+    })
+    .unwrap();
+    set_custody(&accepted, Some("waiting"));
+    reconcile("forward", docs.clone()).await.unwrap();
+    let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
+    let work = &run.works[&spec.work_id];
+    assert_eq!(work.reconciliation.source_revision, Some(docs.clone()));
+    assert!(work.artifact.is_none(), "the moved tip needs fresh review");
+    assert!(work.reconciliation.released.is_empty());
+
+    // A reassignment request is answered by a new pushed source, never by
+    // re-dispatching the unchanged custody it refused.
+    set_custody(&docs, Some("reassignment_required"));
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        run.works
+            .get_mut(&spec.work_id)
+            .unwrap()
+            .reconciliation
+            .source_revision = Some(docs.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        reconcile("unchanged-reassignment", docs.clone())
+            .await
+            .unwrap_err()
+            .contains("reassignment")
+    );
+    let answered = commit("answers the reassignment request");
+    push();
+    reconcile("answered-reassignment", answered.clone())
+        .await
+        .unwrap();
+
+    // A parked worker asks for a corrected brief on unchanged source: the
+    // request, not the released custody, decides the new scope.
+    set_custody(&answered, Some("reassignment_required"));
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        run.works
+            .get_mut(&spec.work_id)
+            .unwrap()
+            .reconciliation
+            .source_revision = Some(answered.clone());
+        Ok(())
+    })
+    .unwrap();
+    let rescope = |key: &str, work: WorkSpec| {
+        planner_workflow::operate(
+            &f.shared,
+            SID,
+            None,
+            Operation::Reconcile {
+                key: key.into(),
+                work,
+                source_revision: answered.clone(),
+                evidence: vec!["preserved-source.md".into()],
+            },
+        )
+    };
+    let mut moved_guide = spec.clone();
+    moved_guide.scope = "the parked remainder".into();
+    moved_guide.external_id = Some("Docs/Plans/OTHER.md".into());
+    assert!(rescope("moved-guide", moved_guide).await.is_err());
+    let mut corrected = spec.clone();
+    corrected.scope = "the parked remainder after staging passes".into();
+    rescope("corrected-scope", corrected.clone()).await.unwrap();
+    let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
+    assert_eq!(run.works[&spec.work_id].spec, corrected);
+    // Restore the original brief for the remaining custody cases.
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        run.works.get_mut(&spec.work_id).unwrap().spec = spec.clone();
+        Ok(())
+    })
+    .unwrap();
+
+    // Rewinding past custody no round ever deployed is the worker's call.
+    git(path, &["reset", "--hard", &base]);
+    let rewound = commit("rewound onto green staging");
+    push();
+    set_custody(&accepted, Some("reassignment_required"));
+    reconcile("undeployed-rewind", rewound.clone())
+        .await
+        .unwrap();
+
+    // Once a round deployed it, the same rewind is refused.
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        run.releases.insert(
+            "deployed".into(),
+            release(
+                &[
+                    Stage::Selected,
+                    Stage::CandidatePassed,
+                    Stage::StagingDeployed,
+                    Stage::Failed,
+                ],
+                &pinned,
+            ),
+        );
+        run.releases.get_mut("deployed").unwrap().superseded_by = Some("abandoned".into());
+        Ok(())
+    })
+    .unwrap();
+    set_custody(&accepted, Some("reassignment_required"));
+    assert!(
+        reconcile("deployed-rewind", rewound.clone())
+            .await
+            .unwrap_err()
+            .contains("cannot be rewound")
+    );
+
+    // A production-passed round shipped the accepted artifact. The work that
+    // continued past it reconciles forward, and the round can then be disposed.
+    git(path, &["reset", "--hard", &docs]);
+    let continued = commit("continued after production");
+    push();
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        run.releases.remove("deployed");
+        run.releases.insert(
+            "shipped".into(),
+            release(
+                &[
+                    Stage::Selected,
+                    Stage::CandidatePassed,
+                    Stage::StagingDeployed,
+                    Stage::StagingPassed,
+                    Stage::ProductionMerged,
+                    Stage::ProductionDeployed,
+                    Stage::ProductionPassed,
+                ],
+                &accepted,
+            ),
+        );
+        Ok(())
+    })
+    .unwrap();
+    set_custody(&accepted, Some("reassignment_required"));
+    let dispose = |run: &mut planner_workflow::PlannerRun| {
+        router_acp::planner_release::record(
+            run,
+            "shipped",
+            &Checkpoint {
+                stage: Stage::Disposed,
+                revision: accepted.clone(),
+                works: BTreeMap::new(),
+                replaces: None,
+                evidence: BTreeMap::from([("disposition-commit".into(), "disposition.md".into())]),
+            },
+        )
+    };
+    planner_workflow::mutate(&f.shared, SID, |run| {
+        assert!(dispose(run).unwrap_err().contains("integration receipt"));
+        Ok(())
+    })
+    .unwrap();
+    reconcile("shipped-forward", continued.clone())
+        .await
+        .unwrap();
+    let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
+    assert_eq!(
+        run.works[&spec.work_id].reconciliation.released,
+        BTreeMap::from([("shipped".to_string(), accepted.clone())])
+    );
+    planner_workflow::mutate(&f.shared, SID, |run| dispose(run)).unwrap();
+}
+
 #[tokio::test]
 async fn obsolete_worker_retirement_is_verified_terminal_and_not_integration() {
     let temp = tempfile::tempdir().unwrap();
@@ -8082,6 +8573,88 @@ async fn obsolete_worker_retirement_is_verified_terminal_and_not_integration() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn only_an_active_release_membership_blocks_retirement() {
+    use router_acp::planner_release::{Checkpoint, Release, Stage};
+
+    let temp = tempfile::tempdir().unwrap();
+    let called = temp.path().join("called");
+    let f = fixture(|cfg| {
+        cfg.routers.planner.integrate_check = Some(PlannerHostConfig {
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                format!(
+                    "cat > '{}'; echo '{{\"verified_action\":\"retire\"}}'",
+                    called.display()
+                ),
+            ],
+            timeout_ms: 5_000,
+        });
+    });
+    let revision = "a".repeat(40);
+    let cases = [
+        ("selected", Stage::Selected, None, false),
+        ("deployed", Stage::StagingPassed, None, false),
+        ("failed", Stage::Failed, None, false),
+        ("replaced", Stage::Failed, Some("next"), true),
+        ("abandoned", Stage::Abandoned, None, true),
+        ("disposed", Stage::Disposed, None, true),
+    ];
+    for (name, stage, superseded_by, retires) in cases {
+        let _ = std::fs::remove_file(&called);
+        admit(&f.shared, work(name));
+        let release_id = format!("round-{name}");
+        planner_workflow::mutate(&f.shared, SID, |run| {
+            let works = BTreeMap::from([(name.to_string(), revision.clone())]);
+            run.releases.insert(
+                release_id.clone(),
+                Release {
+                    candidate: revision.clone(),
+                    works: works.clone(),
+                    checkpoints: vec![Checkpoint {
+                        stage,
+                        revision: revision.clone(),
+                        works,
+                        replaces: None,
+                        evidence: BTreeMap::from([("fixture".into(), "receipt.md".into())]),
+                    }],
+                    superseded_by: superseded_by.map(Into::into),
+                },
+            );
+            Ok(())
+        })
+        .unwrap();
+        let before = planner_workflow::load(&f.shared, SID)
+            .unwrap()
+            .unwrap()
+            .releases;
+        let result = planner_workflow::operate(
+            &f.shared,
+            SID,
+            None,
+            Operation::Retire {
+                key: format!("retire-{name}"),
+                work_id: name.into(),
+                reason: "another assignment owns this scope".into(),
+                evidence: BTreeMap::from([("parent-takeover".into(), "evidence.md".into())]),
+            },
+        )
+        .await;
+        // Repository policy still decides every retirement the router allows.
+        assert_eq!(called.exists(), retires, "{name}: host check");
+        let run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
+        if retires {
+            result.unwrap();
+            assert_eq!(run.works[name].status, WorkStatus::Retired, "{name}");
+        } else {
+            assert!(result.unwrap_err().contains(&release_id), "{name}");
+            assert_eq!(run.works[name].status, WorkStatus::Admitted, "{name}");
+        }
+        assert_eq!(before, run.releases, "{name}: release receipts");
+    }
 }
 
 #[tokio::test]
@@ -8807,7 +9380,8 @@ async fn status_json(shared: &Arc<Shared>) -> serde_json::Value {
             shared,
             SID,
             None,
-            Operation::Status { works_only: false,
+            Operation::Status {
+                works_only: false,
                 offset: 0,
                 work_id: None,
             },
@@ -9853,11 +10427,7 @@ async fn terminal_correction_refuses_invalid_custody(version: Option<u32>) {
     planner_workflow::attempt_ended(&v2.shared, SID, &identity, None, "done".into(), false)
         .unwrap();
     let mut wrong_version = changed.clone();
-    wrong_version.completion_contract_version = if version == Some(2) {
-        Some(1)
-    } else {
-        Some(2)
-    };
+    wrong_version.completion_contract_version = if version == Some(2) { Some(1) } else { Some(2) };
     let error = planner_workflow::operate(
         &v2.shared,
         SID,
@@ -11596,7 +12166,8 @@ async fn an_adoption_interrupted_after_its_claim_resumes_losslessly() {
         &f.shared,
         SID,
         None,
-        Operation::Status { works_only: false,
+        Operation::Status {
+            works_only: false,
             offset: 0,
             work_id: None,
         },

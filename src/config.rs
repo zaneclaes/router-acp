@@ -785,6 +785,15 @@ pub struct FailoverConfig {
     /// within this many seconds. A longer wait fails the turn as before.
     #[serde(default = "default_max_wait_secs")]
     pub max_wait_secs: u64,
+    /// Hold a turn open while the network is gone or no candidate is
+    /// routeable, and continue it when that ends (`crate::pause`). Off: the
+    /// turn fails as soon as `max_wait_secs` cannot cover the wait.
+    #[serde(default = "default_true")]
+    pub pause: bool,
+    /// `host:port` addresses that decide whether the network is gone: it is
+    /// when none accepts a connection. Empty uses the configured providers.
+    #[serde(default)]
+    pub connectivity_probes: Vec<String>,
 }
 
 fn default_outage_cordon_secs() -> u64 {
@@ -817,6 +826,8 @@ impl Default for FailoverConfig {
             capacity_cordon_secs: default_capacity_cordon_secs(),
             outage_cordon_secs: default_outage_cordon_secs(),
             max_wait_secs: default_max_wait_secs(),
+            pause: true,
+            connectivity_probes: Vec::new(),
         }
     }
 }
@@ -3099,7 +3110,8 @@ agents:
     fn default_mode_is_auto_unless_explicitly_cleared() {
         let unset = Config::from_yaml("agents:\n- name: codex@one\n").unwrap();
         assert_eq!(unset.default_mode.as_deref(), Some("auto"));
-        let cleared = Config::from_yaml("default_mode: null\nagents:\n- name: codex@one\n").unwrap();
+        let cleared =
+            Config::from_yaml("default_mode: null\nagents:\n- name: codex@one\n").unwrap();
         assert_eq!(cleared.default_mode, None);
         let chat = Config::from_yaml("default_mode: chat\nagents:\n- name: codex@one\n").unwrap();
         assert_eq!(chat.default_mode.as_deref(), Some("chat"));
@@ -3111,9 +3123,12 @@ agents:
     fn codex_preset_states_where_codex_compacts() {
         let cfg = Config::from_yaml("agents:\n- name: codex@one\n").unwrap();
         assert_eq!(cfg.agents[0].compaction_percent, Some(92));
-        let own = Config::from_yaml("agents:\n- name: codex@one\n  compaction_percent: 88\n").unwrap();
+        let own =
+            Config::from_yaml("agents:\n- name: codex@one\n  compaction_percent: 88\n").unwrap();
         assert_eq!(own.agents[0].compaction_percent, Some(88));
-        assert!(Config::from_yaml("agents:\n- name: codex@one\n  compaction_percent: 101\n").is_err());
+        assert!(
+            Config::from_yaml("agents:\n- name: codex@one\n  compaction_percent: 101\n").is_err()
+        );
     }
 
     #[test]

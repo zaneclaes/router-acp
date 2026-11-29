@@ -239,6 +239,14 @@ pub fn is_outage_text(lower: &str) -> bool {
         || is_provider_terms_gate_text(lower)
 }
 
+/// A refusal that stays until someone acts: an adapter too old for its
+/// provider, or terms an account has to accept. Waiting never clears it.
+pub fn needs_a_person(lower: &str) -> bool {
+    lower.contains("upgrade required")
+        || lower.contains("status 426")
+        || is_provider_terms_gate_text(lower)
+}
+
 /// Claude can accept OAuth credentials while refusing every model until the
 /// account accepts updated legal terms. This gate affects the whole account.
 pub fn is_provider_terms_gate_text(lower: &str) -> bool {
@@ -428,9 +436,14 @@ mod tests {
     fn a_session_new_timeout_on_one_adapter_is_local_not_a_provider_outage() {
         let msg = "internal error: \"session/new on claude@2a62/claude-opus-5-5 timed out\"";
         assert!(is_local_adapter_failure(msg));
-        assert!(is_outage_text(msg), "it still counts toward this account's quarantine");
+        assert!(
+            is_outage_text(msg),
+            "it still counts toward this account's quarantine"
+        );
         // A provider timeout reported by the model is not the router's deadline.
-        assert!(!is_local_adapter_failure("upstream request timed out (503)"));
+        assert!(!is_local_adapter_failure(
+            "upstream request timed out (503)"
+        ));
     }
 
     fn parse(text: &str, now_epoch: u64) -> Option<u64> {
