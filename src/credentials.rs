@@ -599,11 +599,20 @@ pub(crate) fn gemini_dir_args(env: &[(String, String)]) -> Vec<String> {
 /// runtime must find an earlier session, and agy keeps one file or directory
 /// per conversation, so concurrent runtimes never write the same entry.
 fn antigravity_runtime(config: &Path, root: &Path, token: &Value) -> Result<(), String> {
+    const SHARED: [&str; 2] = ["conversations", "brain"];
     let private = root.join("antigravity-cli");
     crate::local_state::private_dir(&private)?;
     // Create them before linking, or a first runtime would make private ones.
-    for shared in ["conversations", "brain"] {
-        crate::local_state::private_dir(&config.join("antigravity-cli").join(shared))?;
+    // An account directory this machine cannot write (a read-only mount of a
+    // configuration shared from another machine) keeps them in the runtime
+    // instead: its sessions are then private to this runtime.
+    let shared = SHARED.iter().all(|name| {
+        crate::local_state::private_dir(&config.join("antigravity-cli").join(name)).is_ok()
+    });
+    if !shared {
+        for name in SHARED {
+            crate::local_state::private_dir(&private.join(name))?;
+        }
     }
     #[cfg(unix)]
     for entry in std::fs::read_dir(config.join("antigravity-cli"))
@@ -614,6 +623,7 @@ fn antigravity_runtime(config: &Path, root: &Path, token: &Value) -> Result<(), 
         let name = entry.file_name();
         if name.to_string_lossy() == "antigravity-oauth-token"
             || name.to_string_lossy().starts_with(".router-acp-")
+            || (!shared && SHARED.iter().any(|s| name.to_string_lossy() == *s))
         {
             continue;
         }
@@ -3305,6 +3315,37 @@ flag = 7
                 .is_symlink()
         );
         assert!(!view.root.join("oauth_creds.json").exists());
+    }
+
+    // A CI pod mounts the operator's configuration read-only: the session
+    // still starts, with its conversations private to the runtime.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_runtime_starts_from_an_account_it_cannot_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_root, agent) = fixture("antigravity");
+        let shared = directory(&agent).unwrap().join("antigravity-cli");
+        std::fs::write(shared.join("settings.json"), "{}").unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut env = vec![];
+        let view = runtime(&agent, &mut env).await;
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let view = view.unwrap().unwrap();
+        let private = view.root.join("antigravity-cli");
+        for name in ["conversations", "brain"] {
+            let meta = std::fs::symlink_metadata(private.join(name)).unwrap();
+            assert!(meta.is_dir() && !meta.is_symlink(), "{name} is private");
+            assert!(!shared.join(name).exists(), "{name} was not created in the account");
+        }
+        assert!(
+            std::fs::symlink_metadata(private.join("settings.json"))
+                .unwrap()
+                .is_symlink()
+        );
+        let copy: Value =
+            serde_json::from_slice(&std::fs::read(private.join("antigravity-oauth-token")).unwrap())
+                .unwrap();
+        assert_eq!(copy, read(&agent).unwrap().value);
     }
 
     #[tokio::test]
