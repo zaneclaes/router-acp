@@ -1190,10 +1190,13 @@ fn new_account(shared: &Arc<Shared>, p: &str) -> Result<(AgentConfig, String), A
         return Err(AcpError::invalid_params()
             .data("Account management needs a file-backed router configuration"));
     }
+    // A provider the configuration lists no entry for still has its preset:
+    // its first login adds it, as `- name: <provider>` would.
     let mut agent = shared
         .agent_configs()
         .into_iter()
         .find(|a| provider(a) == Some(p))
+        .or_else(|| preset_agent(shared, p))
         .ok_or_else(|| {
             AcpError::invalid_params().data(format!(
                 "Configure the {p} ACP adapter before adding its login"
@@ -1245,6 +1248,25 @@ fn new_account(shared: &Arc<Shared>, p: &str) -> Result<(AgentConfig, String), A
         });
     }
     Ok((agent, source))
+}
+
+/// The agent a bare `- name: <provider>` entry loads as, with the active
+/// file's `providers.<provider>` overrides applied: the template for the first
+/// account of a provider the configuration does not list.
+fn preset_agent(shared: &Arc<Shared>, p: &str) -> Option<AgentConfig> {
+    let mut document = serde_json::json!({ "agents": [{ "name": p }] });
+    if let Some(providers) = crate::account_scope::active_path(shared)
+        .ok()
+        .and_then(|path| crate::account_scope::document(&path).ok())
+        .and_then(|doc| doc.get("providers").cloned())
+    {
+        document["providers"] = providers;
+    }
+    let mut document = serde_yaml::to_value(&document).ok()?;
+    crate::presets::apply(&mut document);
+    let entry = document.get("agents")?.get(0)?.clone();
+    let agent: AgentConfig = serde_yaml::from_value(entry).ok()?;
+    (provider(&agent) == Some(p)).then_some(agent)
 }
 
 pub(crate) const AUTH_ENV: [&str; 6] = [
@@ -1487,6 +1509,10 @@ async fn run_login(
                     crate::credentials::AGY_NO_UPDATE.0,
                     crate::credentials::AGY_NO_UPDATE.1,
                 );
+                // The login writes the shared token file, never a Keychain
+                // item no other machine (or account) can read.
+                #[cfg(target_os = "macos")]
+                cmd.env("HOME", crate::credentials::keychainless_home(&dir)?);
             }
             _ => {}
         }
@@ -1633,7 +1659,8 @@ async fn finish_login(
                     shared,
                     sid,
                     &format!(
-                        "{message}\nComplete sign-in in your browser. /login cancel stops this login."
+                        // Ends its line: the outcome is the next chunk of the same message.
+                        "{message}\nComplete sign-in in your browser. /login cancel stops this login.\n"
                     ),
                 );
                 shown = Some(message);
@@ -2097,17 +2124,23 @@ async fn publish_added_at(
             .get_mut("agents")
             .and_then(Value::as_array_mut)
             .ok_or("Missing agents configuration")?;
-        let template = templates["agents"]
+        let listed = templates["agents"]
             .as_array()
-            .ok_or("Missing provider templates")?
+            .ok_or("Missing provider templates")?;
+        let template = listed
             .iter()
             .find(|a| a.get("name").and_then(Value::as_str) == Some(source))
             .or_else(|| {
-                templates["agents"]
-                    .as_array()
-                    .unwrap()
+                listed
                     .iter()
                     .find(|a| a.get("name").and_then(Value::as_str) == source.split('@').next())
+            })
+            .cloned()
+            // The first account of an unlisted provider: its preset supplies
+            // everything, so the template is only its name.
+            .or_else(|| {
+                (!source.contains('@') && crate::presets::preset(source).is_some())
+                    .then(|| serde_json::json!({ "name": source }))
             })
             .ok_or("Provider template was removed during login")?;
         let mut added = template.clone();
@@ -3004,6 +3037,66 @@ agents:
         assert_eq!(
             Config::from_file(&path).unwrap().wire_api_model(&candidate),
             "claude-opus-4-6"
+        );
+    }
+
+    #[tokio::test]
+    async fn first_login_of_an_unlisted_provider_adds_it_from_its_preset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("router.yaml");
+        // `providers:` points the preset's HOME at the temp dir, so the new
+        // account directory stays inside it.
+        let yaml = format!(
+            r#"
+state_file: {}
+providers:
+  antigravity:
+    command: {{env: [{{name: HOME, value: {home}}}]}}
+agents:
+  - name: claude
+    command: {{type: stdio, command: mock, env: [{{name: HOME, value: {home}}}]}}
+    model_selection: {{type: config-option}}
+    models: [{{id: opus, cost_rank: 3}}]
+"#,
+            dir.path().join("state.db").display(),
+            home = dir.path().display()
+        );
+        std::fs::write(&path, yaml).unwrap();
+        let shared = Shared::new(Config::from_file(&path).unwrap()).unwrap();
+        let (agent, source) = new_account(&shared, "antigravity").unwrap();
+        assert_eq!(source, "antigravity");
+        assert!(agent.name.starts_with("antigravity@"));
+        assert_eq!(provider(&agent), Some("antigravity"));
+        let account_dir = dir
+            .path()
+            .join(".config/router-acp/accounts")
+            .join(&agent.name);
+        assert!(account_dir.is_dir());
+        assert_eq!(
+            agent.env_var("ANTIGRAVITY_GEMINI_DIR").as_deref(),
+            Some(account_dir.to_str().unwrap())
+        );
+        publish_added(&shared, &agent, &source, &CancellationToken::new())
+            .await
+            .unwrap();
+        let saved = Config::from_file(&path).unwrap();
+        let added = saved
+            .agents
+            .iter()
+            .find(|a| a.name == agent.name)
+            .expect("the new account is saved");
+        assert_eq!(provider(added), Some("antigravity"));
+        assert!(!added.models.is_empty(), "the preset supplies its models");
+        assert_eq!(
+            added.env_var("ANTIGRAVITY_GEMINI_DIR").as_deref(),
+            Some(account_dir.to_str().unwrap())
+        );
+        assert_eq!(saved.agents.len(), 2, "claude stays as it was");
+        assert!(
+            shared
+                .agent_configs()
+                .iter()
+                .any(|a| a.name == agent.name)
         );
     }
 }

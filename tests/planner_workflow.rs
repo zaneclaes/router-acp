@@ -6756,6 +6756,99 @@ async fn two_failed_release_lanes_require_exact_staging_abandonment_before_repai
     );
 }
 
+// A staging-passed release queues its production merge behind a failed
+// production release. That failure's repair must pass it, or neither advances.
+#[tokio::test]
+async fn a_production_repair_passes_a_staging_passed_release_waiting_behind_it() {
+    use router_acp::planner_release::{self, Checkpoint, Stage};
+    let f = fixture(|_| {});
+    let revision = finished_work(&f.shared).await;
+    let mut run = planner_workflow::load(&f.shared, SID).unwrap().unwrap();
+    let checkpoint = |stage, key: &str| Checkpoint {
+        stage,
+        revision: revision.clone(),
+        works: BTreeMap::new(),
+        replaces: None,
+        evidence: BTreeMap::from([(key.into(), "preserved-evidence.md".into())]),
+    };
+    // Each work finishes just before its release selects it: a finished head
+    // left out of a selection would trip the under-batching rule instead.
+    let finish = |run: &mut planner_workflow::PlannerRun, id: &str| {
+        let mut work = run.works["work-1"].clone();
+        work.spec.work_id = id.into();
+        run.works.insert(id.into(), work);
+    };
+    let mut production = checkpoint(Stage::Selected, "selection");
+    production.works.insert("work-1".into(), revision.clone());
+    planner_release::record(&mut run, "production", &production).unwrap();
+    for (stage, key) in [
+        (Stage::CandidatePassed, "candidate-build"),
+        (Stage::StagingDeployed, "staging-rollout"),
+        (Stage::StagingPassed, "staging-smoke"),
+        (Stage::ProductionMerged, "production-pr"),
+    ] {
+        planner_release::record(&mut run, "production", &checkpoint(stage, key)).unwrap();
+    }
+    finish(&mut run, "work-2");
+    let mut staging = checkpoint(Stage::Selected, "selection");
+    staging.works.insert("work-2".into(), revision.clone());
+    planner_release::record(&mut run, "staging", &staging).unwrap();
+    for (stage, key) in [
+        (Stage::CandidatePassed, "candidate-build"),
+        (Stage::StagingDeployed, "staging-rollout"),
+    ] {
+        planner_release::record(&mut run, "staging", &checkpoint(stage, key)).unwrap();
+    }
+    planner_release::record(
+        &mut run,
+        "production",
+        &checkpoint(Stage::Failed, "failure"),
+    )
+    .unwrap();
+
+    finish(&mut run, "work-3");
+    let mut repair = checkpoint(Stage::Selected, "selection");
+    repair.works.insert("work-3".into(), revision.clone());
+    repair.replaces = Some("production".into());
+    // A candidate still deploying to staging holds the lane.
+    assert!(
+        planner_release::record(&mut run, "repair", &repair)
+            .unwrap_err()
+            .contains("staging lane")
+    );
+    planner_release::record(
+        &mut run,
+        "staging",
+        &checkpoint(Stage::StagingPassed, "staging-smoke"),
+    )
+    .unwrap();
+    assert!(
+        planner_release::record(
+            &mut run,
+            "staging",
+            &checkpoint(Stage::ProductionMerged, "production-pr")
+        )
+        .unwrap_err()
+        .contains("preceding production release")
+    );
+    // Only the failed production release's repair passes it.
+    let mut unrelated = repair.clone();
+    unrelated.replaces = None;
+    assert!(planner_release::record(&mut run, "unrelated", &unrelated).is_err());
+    planner_release::record(&mut run, "repair", &repair).unwrap();
+    assert_eq!(
+        run.releases["production"].superseded_by.as_deref(),
+        Some("repair")
+    );
+    for (stage, key) in [
+        (Stage::ProductionMerged, "production-pr"),
+        (Stage::ProductionDeployed, "production-rollout"),
+        (Stage::ProductionPassed, "production-smoke"),
+    ] {
+        planner_release::record(&mut run, "staging", &checkpoint(stage, key)).unwrap();
+    }
+}
+
 // Historical finished heads already on staging must not crowd out new source.
 #[tokio::test]
 async fn release_batching_excludes_only_verified_staging_ancestors() {

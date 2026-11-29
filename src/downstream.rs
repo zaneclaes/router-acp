@@ -243,10 +243,16 @@ pub async fn start_downstream(shared: &Arc<Shared>, key: &ProcessKey) -> Result<
     let spec = shared
         .target_spec(key)
         .ok_or_else(|| AcpError::internal_error().data(format!("unknown target {key}")))?;
+    let mut acp_agent = make_process_transport(shared, &spec);
+    // A seat whose CLI this machine lacks is cordoned here only, in memory:
+    // its candidates stay invalid for this router's life and nothing spawns.
+    if let Some(reason) = acp_agent.missing_program() {
+        shared.set_target_failed(key, &reason);
+        return Err(AcpError::internal_error().data(reason));
+    }
     let upstream = shared
         .upstream()
         .ok_or_else(|| AcpError::internal_error().data("upstream not connected"))?;
-    let mut acp_agent = make_process_transport(shared, &spec);
     let configured = shared
         .agent_configs()
         .into_iter()
@@ -935,6 +941,52 @@ agents:
                 r#"{"bypass_hook_trust":true}"#.to_string()
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn a_seat_whose_cli_is_missing_here_is_cordoned_without_spawning() {
+        use crate::session::CandidateStatus;
+        let yaml = r#"
+agents:
+  - name: claude
+    command: { type: stdio, command: /bin/sh }
+    model_selection: { type: config-option }
+    models: [{ id: opus, cost_rank: 3 }]
+  - name: antigravity
+    command: { type: stdio, command: router-acp-test-absent-cli }
+    model_selection: { type: config-option }
+    models: [{ id: gemini-4-neon, cost_rank: 4 }]
+"#;
+        let shared = Shared::new(Config::from_yaml(yaml).unwrap()).unwrap();
+        let missing = ProcessKey("antigravity".into());
+        let err = start_downstream(&shared, &missing).await.unwrap_err();
+        assert!(format!("{err:?}").contains("not installed on this machine"));
+        let status = |agent: &str| {
+            shared
+                .candidates
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|c| c.id.agent == agent)
+                .unwrap()
+                .status
+                .clone()
+        };
+        assert!(matches!(
+            status("antigravity"),
+            CandidateStatus::Invalid(reason)
+                if reason == "`router-acp-test-absent-cli` is not installed on this machine"
+        ));
+        // A process death never revives a seat the machine cannot run.
+        shared.mark_target_dead(&missing, "exited");
+        assert!(matches!(status("antigravity"), CandidateStatus::Invalid(_)));
+        // The installed seat is untouched (it fails later only for want of an
+        // upstream connection, never as missing).
+        let err = start_downstream(&shared, &ProcessKey("claude".into()))
+            .await
+            .unwrap_err();
+        assert!(!format!("{err:?}").contains("not installed"));
+        assert!(!matches!(status("claude"), CandidateStatus::Invalid(_)));
     }
 
     #[test]

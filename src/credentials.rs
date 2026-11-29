@@ -561,6 +561,23 @@ pub(crate) async fn runtime(
 /// list replaces the preset's.
 pub(crate) const AGY_NO_UPDATE: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
 
+/// The `HOME` an Antigravity login runs with on macOS: an empty private
+/// directory inside the login's own `--gemini-dir`.
+///
+/// agy stores its sign-in in the login Keychain through `/usr/bin/security`
+/// (an absolute path, so no `PATH` shim like Claude's can stand in). With no
+/// `~/Library/Keychains` under `HOME`, `security` finds no default keychain,
+/// the write fails, and agy falls back to its file store,
+/// `antigravity-cli/antigravity-oauth-token`: the file this router publishes
+/// to the account directory, where every machine sharing the configuration
+/// (Linux included) reads it. Only the login runs here; sessions keep the
+/// real `HOME`, so the tools they run (git, gh) keep their Keychain logins.
+pub(crate) fn keychainless_home(login_dir: &Path) -> Result<PathBuf, String> {
+    let home = login_dir.join(".keychainless-home");
+    crate::local_state::private_dir(&home)?;
+    Ok(home)
+}
+
 /// agy has no directory variable; its state directory is the `--gemini-dir`
 /// flag. The router names that directory `ANTIGRAVITY_GEMINI_DIR` like every
 /// other provider's, and each agy spawn turns it into these arguments.
@@ -582,11 +599,20 @@ pub(crate) fn gemini_dir_args(env: &[(String, String)]) -> Vec<String> {
 /// runtime must find an earlier session, and agy keeps one file or directory
 /// per conversation, so concurrent runtimes never write the same entry.
 fn antigravity_runtime(config: &Path, root: &Path, token: &Value) -> Result<(), String> {
+    const SHARED: [&str; 2] = ["conversations", "brain"];
     let private = root.join("antigravity-cli");
     crate::local_state::private_dir(&private)?;
     // Create them before linking, or a first runtime would make private ones.
-    for shared in ["conversations", "brain"] {
-        crate::local_state::private_dir(&config.join("antigravity-cli").join(shared))?;
+    // An account directory this machine cannot write (a read-only mount of a
+    // configuration shared from another machine) keeps them in the runtime
+    // instead: its sessions are then private to this runtime.
+    let shared = SHARED.iter().all(|name| {
+        crate::local_state::private_dir(&config.join("antigravity-cli").join(name)).is_ok()
+    });
+    if !shared {
+        for name in SHARED {
+            crate::local_state::private_dir(&private.join(name))?;
+        }
     }
     #[cfg(unix)]
     for entry in std::fs::read_dir(config.join("antigravity-cli"))
@@ -597,6 +623,7 @@ fn antigravity_runtime(config: &Path, root: &Path, token: &Value) -> Result<(), 
         let name = entry.file_name();
         if name.to_string_lossy() == "antigravity-oauth-token"
             || name.to_string_lossy().starts_with(".router-acp-")
+            || (!shared && SHARED.iter().any(|s| name.to_string_lossy() == *s))
         {
             continue;
         }
@@ -1929,6 +1956,28 @@ pub async fn repair_for_helper(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The lever the Antigravity login relies on: under this HOME, macOS
+    // `security` has no default keychain to write agy's sign-in into.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_antigravity_login_home_has_no_keychain() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let home = keychainless_home(dir.path()).unwrap();
+        assert!(home.starts_with(dir.path()));
+        assert_eq!(
+            std::fs::metadata(&home).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+        let out = std::process::Command::new("/usr/bin/security")
+            .arg("default-keychain")
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "a default keychain was found");
+    }
 
     #[tokio::test]
     async fn credential_repair_excludes_an_older_router_on_the_same_account() {
@@ -3266,6 +3315,37 @@ flag = 7
                 .is_symlink()
         );
         assert!(!view.root.join("oauth_creds.json").exists());
+    }
+
+    // A CI pod mounts the operator's configuration read-only: the session
+    // still starts, with its conversations private to the runtime.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_runtime_starts_from_an_account_it_cannot_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_root, agent) = fixture("antigravity");
+        let shared = directory(&agent).unwrap().join("antigravity-cli");
+        std::fs::write(shared.join("settings.json"), "{}").unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut env = vec![];
+        let view = runtime(&agent, &mut env).await;
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let view = view.unwrap().unwrap();
+        let private = view.root.join("antigravity-cli");
+        for name in ["conversations", "brain"] {
+            let meta = std::fs::symlink_metadata(private.join(name)).unwrap();
+            assert!(meta.is_dir() && !meta.is_symlink(), "{name} is private");
+            assert!(!shared.join(name).exists(), "{name} was not created in the account");
+        }
+        assert!(
+            std::fs::symlink_metadata(private.join("settings.json"))
+                .unwrap()
+                .is_symlink()
+        );
+        let copy: Value =
+            serde_json::from_slice(&std::fs::read(private.join("antigravity-oauth-token")).unwrap())
+                .unwrap();
+        assert_eq!(copy, read(&agent).unwrap().value);
     }
 
     #[tokio::test]

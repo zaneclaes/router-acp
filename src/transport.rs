@@ -217,6 +217,42 @@ pub struct ProcessTransport {
     pub scrub_auth_env: bool,
 }
 
+impl ProcessTransport {
+    /// Why this machine cannot run the adapter's program, when it cannot: a
+    /// path that is no executable file, or a bare name on no `PATH` entry
+    /// (the adapter's own `PATH`, else the router's). Checked per process
+    /// and never written anywhere, so a configuration shared between machines
+    /// cordons a seat only where its CLI is missing.
+    pub fn missing_program(&self) -> Option<String> {
+        let executable = |path: &std::path::Path| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::metadata(path)
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            }
+            #[cfg(not(unix))]
+            {
+                path.is_file()
+            }
+        };
+        let found = if self.command.contains(std::path::MAIN_SEPARATOR) {
+            executable(std::path::Path::new(&self.command))
+        } else {
+            let path = self
+                .env
+                .iter()
+                .rev()
+                .find(|(name, _)| name == "PATH")
+                .map(|(_, value)| std::ffi::OsString::from(value))
+                .or_else(|| std::env::var_os("PATH"))
+                .unwrap_or_default();
+            std::env::split_paths(&path).any(|dir| executable(&dir.join(&self.command)))
+        };
+        (!found).then(|| format!("`{}` is not installed on this machine", self.command))
+    }
+}
+
 /// Environment every downstream adapter process inherits from this router
 /// (`ROUTER_ACP_CONFIG`, `ROUTER_ACP_BIN`), so tools running inside an adapter
 /// — a host's hooks — can tell they are router-hosted and find this config.
@@ -339,6 +375,39 @@ mod tests {
     use agent_client_protocol::schema::ProtocolVersion;
     use agent_client_protocol::schema::v1::InitializeRequest;
     use agent_client_protocol::{Client as ClientPeer, UntypedRole};
+
+    #[test]
+    fn missing_program_reads_this_machine_and_the_adapters_path() {
+        let transport = |command: &str, env: Vec<(String, String)>| ProcessTransport {
+            name: "x".into(),
+            command: command.into(),
+            args: Vec::new(),
+            env,
+            scrub_auth_env: false,
+        };
+        assert_eq!(transport("/bin/sh", Vec::new()).missing_program(), None);
+        assert_eq!(transport("sh", Vec::new()).missing_program(), None);
+        assert_eq!(
+            transport("router-acp-test-absent-cli", Vec::new()).missing_program(),
+            Some("`router-acp-test-absent-cli` is not installed on this machine".into())
+        );
+        assert!(transport("/nonexistent/agy", Vec::new()).missing_program().is_some());
+        // A directory or a non-executable file is not a program.
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("agy");
+        std::fs::write(&plain, "").unwrap();
+        assert!(transport(plain.to_str().unwrap(), Vec::new()).missing_program().is_some());
+        assert!(transport(dir.path().to_str().unwrap(), Vec::new()).missing_program().is_some());
+        // The adapter's own PATH, when set, is the one searched.
+        let only_dir = vec![("PATH".to_string(), dir.path().display().to_string())];
+        assert!(transport("sh", only_dir.clone()).missing_program().is_some());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(transport("agy", only_dir).missing_program(), None);
+        }
+    }
 
     #[tokio::test]
     async fn lines_transport_flushes_each_line() {
