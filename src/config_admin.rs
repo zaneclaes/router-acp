@@ -297,7 +297,10 @@ fn name_of(entry: &Value) -> Option<&str> {
 /// `claude@<id>`, when no live entry still has that name), supplies its
 /// models and other settings; the live entry keeps its `ACCOUNT_FIELDS`. A
 /// proposed account the router does not have is dropped: accounts are added
-/// through `/login`. Other proposed agents are kept as proposed.
+/// through `/login`. The exception is a provider's base entry (`kimi`, no
+/// `@<id>`) when no live entry has that provider at all: `/login` needs that
+/// adapter to add the provider's first account. Other proposed agents are
+/// kept as proposed.
 fn keep_router_accounts(proposed: &mut Value, live: &Value) {
     let Some(live_agents) = live.get("agents").and_then(Value::as_array) else {
         return;
@@ -342,8 +345,14 @@ fn keep_router_accounts(proposed: &mut Value, live: &Value) {
         }
         agents.push(Value::Object(next));
     }
+    let new_provider = |offer: &Value| {
+        entry_provider(offer).is_some_and(|p| {
+            name_of(offer).is_some_and(|n| !n.contains('@'))
+                && !live_agents.iter().any(|a| entry_provider(a) == Some(p))
+        })
+    };
     for offer in offered {
-        let keep = entry_provider(&offer).is_none()
+        let keep = (entry_provider(&offer).is_none() || new_provider(&offer))
             && !agents
                 .iter()
                 .any(|a| name_of(a).is_some() && name_of(a) == name_of(&offer));
@@ -469,6 +478,40 @@ mod tests {
         assert_eq!(agents[0]["command"]["env"][0]["value"], "/seats/claude@one");
         assert_eq!(agents[1]["models"][0]["id"], "h");
         assert_ne!(shown["revision"], before);
+    }
+
+    #[test]
+    fn apply_adds_the_base_entry_of_a_provider_the_router_has_never_had() {
+        let seat = ", env: [{name: CLAUDE_CONFIG_DIR, value: /seats/claude@one}]";
+        let (_dir, path) = fixture(&agent("claude@one", seat));
+        let before = show(&path).unwrap()["revision"].clone();
+        let mut proposed = doc(&path);
+        let entry = |name: &str| {
+            serde_json::json!({"name": name, "command": {"type": "stdio", "command": "mock-agent"},
+                "model_selection": {"type": "config-option"}, "models": [{"id": "m", "cost_rank": 1}]})
+        };
+        // A host lists a provider new to this router, an account of it, and a
+        // second base entry of a provider the router already has.
+        proposed["agents"] = serde_json::json!([
+            entry("claude@one"),
+            entry("kimi"),
+            entry("kimi@ghost"),
+            entry("claude")
+        ]);
+        let shown = apply(&path, proposed, before.as_str(), false).unwrap();
+        let names: Vec<_> = shown["config"]["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(name_of)
+            .collect();
+        // The kept base entry settles into a seat account, as a first boot's does.
+        assert_eq!(names.len(), 2, "{names:?}");
+        assert_eq!(names[0], "claude@one");
+        assert!(
+            names[1].starts_with("kimi@") && names[1] != "kimi@ghost",
+            "{names:?}"
+        );
     }
 
     #[test]
