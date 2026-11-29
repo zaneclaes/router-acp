@@ -1655,7 +1655,8 @@ async fn finish_login(
                     shared,
                     sid,
                     &format!(
-                        "{message}\nComplete sign-in in your browser. /login cancel stops this login."
+                        // Ends its line: the outcome is the next chunk of the same message.
+                        "{message}\nComplete sign-in in your browser. /login cancel stops this login.\n"
                     ),
                 );
                 shown = Some(message);
