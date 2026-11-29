@@ -193,6 +193,9 @@ pub struct HeadroomTracker {
     /// Client paid-usage consent, independent of provider quota readings.
     /// None denies overage; a deadline grants it until that instant.
     overage_permissions: HashMap<String, Option<SystemTime>>,
+    /// Each agent's provider login (`accounts::login_key`). Agents with one
+    /// login are one account: a reactive cordon on any of them holds them all.
+    logins: HashMap<String, String>,
 }
 
 impl HeadroomTracker {
@@ -212,7 +215,34 @@ impl HeadroomTracker {
             availability_poll: HashMap::new(),
             availability_hints: HashMap::new(),
             overage_permissions: HashMap::new(),
+            logins: HashMap::new(),
         }
+    }
+
+    /// Record (or forget, with `None`) the provider login `agent` is signed in as.
+    pub fn set_login(&mut self, agent: &str, login: Option<String>) {
+        match login {
+            Some(login) => self.logins.insert(agent.to_string(), login),
+            None => self.logins.remove(agent),
+        };
+    }
+
+    /// `agent` and every other agent signed in as the same login, sorted.
+    pub fn same_login(&self, agent: &str) -> Vec<String> {
+        let mut agents: Vec<String> = match self.logins.get(agent) {
+            Some(login) => self
+                .logins
+                .iter()
+                .filter(|(_, l)| *l == login)
+                .map(|(a, _)| a.clone())
+                .collect(),
+            None => Vec::new(),
+        };
+        if !agents.iter().any(|a| a == agent) {
+            agents.push(agent.to_string());
+        }
+        agents.sort();
+        agents
     }
 
     /// Replace proactive per-candidate usage cordons wholesale. Tests and
@@ -243,33 +273,38 @@ impl HeadroomTracker {
     /// implicates only that candidate's budget rather than its agent's — a
     /// monthly/spend cap denies the model whose plan window is already spent
     /// while the agent's other models still have plan budget of their own.
-    /// Never shortens an existing cordon.
+    /// Never shortens an existing cordon. The same model on every account of
+    /// the same login is cordoned with it: it is the same budget.
     pub fn cordon_candidate(
         &mut self,
         id: &CandidateId,
         reason: impl Into<String>,
         resets_at: SystemTime,
     ) {
-        if self
-            .candidate_cordons
-            .get(id)
-            .is_some_and(|c| c.resets_at >= resets_at)
-        {
-            return;
-        }
+        let reason = reason.into();
         let epoch = resets_at
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        self.candidate_cordons.insert(
-            id.clone(),
-            UsageCordon {
-                reason: reason.into(),
-                resets_at,
-                resets_at_rfc3339: crate::usage::epoch_to_rfc3339(epoch),
-                soft: false,
-            },
-        );
+        for agent in self.same_login(&id.agent) {
+            let id = CandidateId::new(&agent, &id.model);
+            if self
+                .candidate_cordons
+                .get(&id)
+                .is_some_and(|c| c.resets_at >= resets_at)
+            {
+                continue;
+            }
+            self.candidate_cordons.insert(
+                id,
+                UsageCordon {
+                    reason: reason.clone(),
+                    resets_at,
+                    resets_at_rfc3339: crate::usage::epoch_to_rfc3339(epoch),
+                    soft: false,
+                },
+            );
+        }
     }
 
     /// Cordon `model` on every account of `lineage` until `resets_at`. A
@@ -494,13 +529,13 @@ impl HeadroomTracker {
         let duration = duration.unwrap_or(self.cordon_default);
         let until = now + duration;
         let reason = reason.into();
-        // Never shorten an existing cordon.
-        let entry = self
-            .cordons
-            .entry(agent.to_string())
-            .or_insert((until, reason.clone()));
-        if until > entry.0 {
-            *entry = (until, reason);
+        // One login is one account: its siblings hit the same limit.
+        for agent in self.same_login(agent) {
+            // Never shorten an existing cordon.
+            let entry = self.cordons.entry(agent).or_insert((until, reason.clone()));
+            if until > entry.0 {
+                *entry = (until, reason.clone());
+            }
         }
         duration
     }
@@ -758,6 +793,64 @@ mod tests {
         t.cordon_at("claude", Some(Duration::from_secs(60)), "smaller", now);
         let (remaining, _) = t.cordon_active_at("claude", now).unwrap();
         assert!(remaining > Duration::from_secs(7000), "not shortened");
+    }
+
+    #[test]
+    fn a_cordon_holds_every_account_of_one_login_and_clears_with_it() {
+        let mut t = tracker(100);
+        t.set_login("grok@752d", Some("grok:same".into()));
+        t.set_login("grok@7cc4", Some("grok:same".into()));
+        t.set_login("grok@3d9b", Some("grok:other".into()));
+        let now = Instant::now();
+        // xAI's gate closes on one directory of the login.
+        t.cordon_at("grok@7cc4", Some(Duration::from_secs(600)), "gate", now);
+        let (_, reason) = t.cordon_active_at("grok@752d", now).unwrap();
+        assert_eq!(reason, "gate", "the sibling directory is the same login");
+        assert!(t.cordon_active_at("grok@7cc4", now).is_some());
+        assert!(
+            t.cordon_active_at("grok@3d9b", now).is_none(),
+            "a different login keeps routing"
+        );
+        let later = now + Duration::from_secs(601);
+        assert!(t.cordon_active_at("grok@752d", later).is_none());
+        assert!(t.cordon_active_at("grok@7cc4", later).is_none());
+    }
+
+    #[test]
+    fn unknown_login_never_groups() {
+        let mut t = tracker(100);
+        t.set_login("grok@a", None);
+        t.set_login("grok@b", None);
+        let now = Instant::now();
+        t.cordon_at("grok@a", None, "gate", now);
+        assert!(t.cordon_active_at("grok@b", now).is_none());
+        assert_eq!(t.same_login("grok@a"), ["grok@a"]);
+    }
+
+    #[test]
+    fn a_candidate_cordon_holds_that_model_on_every_account_of_one_login() {
+        let mut t = tracker(100);
+        t.set_login("codex", Some("codex:same".into()));
+        t.set_login("codex@dup", Some("codex:same".into()));
+        let now = SystemTime::now();
+        let resets = now + Duration::from_secs(600);
+        t.cordon_candidate(&CandidateId::new("codex@dup", "gpt-5.5"), "spend", resets);
+        assert!(
+            t.usage_cordon_at(&CandidateId::new("codex", "gpt-5.5"), now)
+                .is_some()
+        );
+        assert!(
+            t.usage_cordon_at(&CandidateId::new("codex", "gpt-5.6-sol"), now)
+                .is_none(),
+            "only the capped model"
+        );
+        assert!(
+            t.usage_cordon_at(
+                &CandidateId::new("codex", "gpt-5.5"),
+                resets + Duration::from_secs(1)
+            )
+            .is_none()
+        );
     }
 
     #[test]

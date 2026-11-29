@@ -179,6 +179,288 @@ pub fn identity(agent: &AgentConfig) -> (String, Option<String>) {
     }
 }
 
+/// The provider login an account is signed in as, as an opaque key: two
+/// entries with the same key are one account, however many directories the
+/// router keeps for it. The key is `<provider>:<sha256>` over the login's
+/// stable metadata: its subject (the provider's user or principal id where
+/// its metadata records one, else the email), plus the workspace or
+/// organization where the provider has one (one email can hold a personal
+/// and a Team seat). Only an account that names its own credential directory
+/// has a key; a seat on the CLI's shared default, a provider without identity
+/// metadata, or an unreadable login is `None` and never groups with another.
+pub(crate) fn login_key(agent: &AgentConfig) -> Option<String> {
+    let p = provider(agent)?;
+    let variable = directory_variable(p);
+    if !agent
+        .command
+        .env
+        .iter()
+        .any(|v| v.name == variable && !v.value.is_empty())
+    {
+        return None;
+    }
+    let dir = directory(agent)?;
+    let parts: Vec<String> = match p {
+        "claude" => {
+            let meta = read_json(&dir.join(".claude.json"))?;
+            let account = meta.get("oauthAccount")?;
+            let subject = account
+                .get("accountUuid")
+                .or_else(|| account.get("emailAddress"))
+                .and_then(Value::as_str)?;
+            let org = account.get("organizationUuid").and_then(Value::as_str);
+            vec![subject.into(), org.unwrap_or_default().into()]
+        }
+        "codex" => {
+            let auth = read_json(&dir.join("auth.json"))?;
+            let claims = auth
+                .pointer("/tokens/id_token")
+                .and_then(Value::as_str)
+                .and_then(jwt_claims);
+            let subject = claims
+                .as_ref()
+                .and_then(|v| v.get("sub").or_else(|| v.get("email")))
+                .or_else(|| auth.get("email"))
+                .and_then(Value::as_str)?;
+            let workspace = claims
+                .as_ref()
+                .and_then(|v| v.get("https://api.openai.com/auth"))
+                .and_then(|v| v.get("chatgpt_account_id"))
+                .and_then(Value::as_str);
+            vec![subject.into(), workspace.unwrap_or_default().into()]
+        }
+        "grok" => {
+            let auth = read_json(&dir.join("auth.json"))?;
+            // Grok keys a current login by issuer and principal id.
+            let subject = crate::credentials::grok_principal(&auth).or_else(|| {
+                crate::credentials::grok_auth(&auth)?
+                    .get("email")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })?;
+            vec![subject]
+        }
+        "antigravity" => {
+            let token = read_json(&dir.join("antigravity-cli/antigravity-oauth-token"))?;
+            vec![token.get("id_token_email").and_then(Value::as_str)?.into()]
+        }
+        _ => return None,
+    };
+    let subject = parts[0].trim().to_ascii_lowercase();
+    if subject.is_empty() {
+        return None;
+    }
+    let mut material = subject;
+    for part in &parts[1..] {
+        material.push('\n');
+        material.push_str(part.trim());
+    }
+    Some(format!(
+        "{p}:{}",
+        crate::usage_cache::fingerprint(&material)
+    ))
+}
+
+/// Registered accounts that are the same provider login as `agent`, `agent`
+/// excluded, in drain order.
+fn same_login_accounts(shared: &Arc<Shared>, agent: &AgentConfig) -> Vec<AgentConfig> {
+    let (Some(p), Some(key)) = (provider(agent), login_key(agent)) else {
+        return Vec::new();
+    };
+    accounts(shared, p)
+        .into_iter()
+        .filter(|a| a.name != agent.name && login_key(a).as_deref() == Some(key.as_str()))
+        .collect()
+}
+
+/// `(survivor, duplicate)` account names: registered accounts signed in as one
+/// login (`key`) from distinct directories, serving the same models. The
+/// survivor of each login is its first account in drain order
+/// (`account_priority`, then configuration order). Entries that share one
+/// directory are one seat already and are left alone.
+fn same_login_duplicates(
+    agents: &[AgentConfig],
+    key: impl Fn(&AgentConfig) -> Option<String>,
+) -> Vec<(String, String)> {
+    let mut order: Vec<(usize, &AgentConfig, String)> = agents
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| registered(a))
+        .filter_map(|(i, a)| Some((i, a, key(a)?)))
+        .collect();
+    order.sort_by_key(|(i, a, _)| (a.account_priority.unwrap_or(u32::MAX), *i));
+    fn models(agent: &AgentConfig) -> Vec<&str> {
+        let mut ids: Vec<&str> = agent.models.iter().map(|m| m.id.as_str()).collect();
+        ids.sort_unstable();
+        ids
+    }
+    let mut survivors: Vec<(&AgentConfig, &str)> = Vec::new();
+    let mut duplicates = Vec::new();
+    for (_, agent, login) in &order {
+        let agent: &AgentConfig = agent;
+        let survivor = survivors.iter().find(|(s, k)| {
+            *k == login.as_str() && directory(s) != directory(agent) && models(s) == models(agent)
+        });
+        match survivor {
+            Some((s, _)) => duplicates.push((s.name.clone(), agent.name.clone())),
+            None => survivors.push((agent, login.as_str())),
+        }
+    }
+    duplicates
+}
+
+/// One login is one account wherever accounts are listed, counted or routed:
+/// drop every same-login duplicate (`same_login_duplicates`) from a loaded
+/// configuration. The router's next start folds it into its survivor on disk
+/// (`merge_same_login_accounts`).
+pub(crate) fn collapse_same_logins(cfg: &mut Config) {
+    let duplicates = same_login_duplicates(&cfg.agents, login_key);
+    if duplicates.is_empty() {
+        return;
+    }
+    cfg.agents
+        .retain(|a| !duplicates.iter().any(|(_, dup)| dup == &a.name));
+}
+
+/// When `agent`'s login files last changed: a refresh rewrites them, so the
+/// newest is the freshest credential of a login.
+fn credential_modified(agent: &AgentConfig) -> Option<std::time::SystemTime> {
+    let dir = directory(agent)?;
+    credential_entries(provider(agent)?)
+        .iter()
+        .filter_map(|name| std::fs::metadata(dir.join(name)).ok()?.modified().ok())
+        .max()
+}
+
+/// Replace the login files in `to` with those in `from`, each swapped in
+/// whole (copied beside, then renamed), so `to` always holds a complete login.
+fn replace_login(provider: &str, from: &Path, to: &Path) -> Result<(), String> {
+    for name in credential_entries(provider) {
+        let source = from.join(name);
+        if std::fs::symlink_metadata(&source).is_err() {
+            continue;
+        }
+        let target = to.join(name);
+        if let Some(parent) = target.parent().filter(|p| *p != to) {
+            crate::local_state::private_dir(parent)
+                .map_err(|e| format!("cannot create the directory for {name}: {e}"))?;
+        }
+        let staged = target.with_file_name(format!(
+            ".{}.login-{}",
+            target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("login"),
+            uuid::Uuid::new_v4().simple()
+        ));
+        if let Err(e) = copy_private(&source, &staged) {
+            remove_entry(&staged);
+            return Err(format!("cannot copy {name}: {e}"));
+        }
+        if let Err(e) = std::fs::rename(&staged, &target) {
+            remove_entry(&staged);
+            return Err(format!("cannot replace {name}: {e}"));
+        }
+    }
+    Ok(())
+}
+
+/// A sign-in that turned out to be an account already connected updates that
+/// account: its login files take the new sign-in's.
+fn update_existing_login(added: &AgentConfig, existing: &AgentConfig) -> Result<(), String> {
+    let p = provider(existing).ok_or("Unknown provider")?;
+    let (Some(from), Some(to)) = (directory(added), directory(existing)) else {
+        return Err(format!("{} has no login directory", existing.name));
+    };
+    replace_login(p, &from, &to)
+}
+
+/// When a just-completed Add Account sign-in is a login already connected for
+/// its provider: that account, after it took the new sign-in's credential.
+/// `None` when the sign-in is a new login.
+fn fold_into_existing(
+    shared: &Arc<Shared>,
+    added: &AgentConfig,
+) -> Option<Result<AgentConfig, String>> {
+    let existing = same_login_accounts(shared, added).into_iter().next()?;
+    Some(update_existing_login(added, &existing).map(|()| existing))
+}
+
+/// Fold same-login duplicates in the configuration file into one account
+/// each: the survivor (`same_login_duplicates`) takes the newest credential
+/// of the login, every exact `<duplicate>/<model>` reference points at it,
+/// the duplicate entries are removed, and the configuration is saved under
+/// the accounts lock. Only after the save are the duplicates' own router
+/// account directories removed, so the surviving login is never lost.
+///
+/// A duplicate inherited from another file, or declared in an `accounts:`
+/// list, stays in its file; it is still hidden when the configuration loads
+/// (`collapse_same_logins`). Returns one line per merged account.
+pub fn merge_same_login_accounts(config_path: &Path) -> Result<Vec<String>, String> {
+    let Ok(_lock) = ConfigLock::acquire(config_path.to_path_buf()) else {
+        return Ok(vec![
+            "same-login accounts: configuration busy; retried at the next start".into(),
+        ]);
+    };
+    let raw = crate::project_config::read(config_path)?.ok_or("Missing router configuration")?;
+    let inherited = crate::project_config::inherited_names(config_path)?;
+    let cfg = Config::from_yaml(&raw).map_err(|e| e.to_string())?;
+    let mut document: Value = serde_yaml::from_str(&raw).map_err(|e| e.to_string())?;
+    let mut report = Vec::new();
+    let mut merged: Vec<(String, String)> = Vec::new();
+    let mut retired: Vec<PathBuf> = Vec::new();
+    let find = |name: &str| cfg.agents.iter().find(|a| a.name == name);
+    for (survivor, duplicate) in same_login_duplicates(&cfg.agents, login_key) {
+        let (Some(keep), Some(old)) = (find(&survivor), find(&duplicate)) else {
+            continue;
+        };
+        if inherited.contains(&duplicate) {
+            continue;
+        }
+        let Some(entries) = document.get_mut("agents").and_then(Value::as_array_mut) else {
+            break;
+        };
+        let Some(index) = entries.iter().position(|e| {
+            e.get("name").and_then(Value::as_str) == Some(duplicate.as_str())
+                && e.get("accounts").is_none()
+        }) else {
+            continue;
+        };
+        let (Some(p), Some(from), Some(to)) = (provider(old), directory(old), directory(keep))
+        else {
+            continue;
+        };
+        if credential_modified(old) > credential_modified(keep)
+            && let Err(why) = replace_login(p, &from, &to)
+        {
+            report.push(format!("{duplicate}: kept beside {survivor} ({why})"));
+            continue;
+        }
+        entries.remove(index);
+        // Only a directory the router created for this account is removed.
+        let owned = old.env_var("HOME").map(|home| {
+            PathBuf::from(home)
+                .join(".config/router-acp/accounts")
+                .join(&duplicate)
+        });
+        if let Some(owned) = owned.filter(|o| o.canonicalize().ok().as_ref() == Some(&from)) {
+            retired.push(owned);
+        }
+        report.push(format!(
+            "{duplicate}: same login as {survivor}; merged into {survivor}"
+        ));
+        merged.push((duplicate, survivor));
+    }
+    if merged.is_empty() {
+        return Ok(report);
+    }
+    rename_candidate_references(&mut document, &merged);
+    save_document(config_path, &document)
+        .map_err(|e| format!("same-login accounts were not merged: {e}"))?;
+    retired.iter().for_each(|dir| remove_entry(dir));
+    Ok(report)
+}
+
 fn plan_label(provider: &str, plan: &str) -> String {
     let lower = plan.to_ascii_lowercase();
     if provider == "claude" && lower.contains("max") {
@@ -1348,6 +1630,8 @@ fn start_login(
                 Err("This account's previous adapter did not stop. Login was not started.".into())
             }
         };
+        // The connected account this sign-in turned out to be, when it was one.
+        let mut existing: Option<AgentConfig> = None;
         let result = match result {
             Ok(()) if runner.cancel.is_cancelled() => {
                 Err("Login cancelled. Existing accounts remain registered.".into())
@@ -1355,10 +1639,13 @@ fn start_login(
             Ok(()) if crate::credentials::request_generation(&agent).is_none() => Err(format!(
                 "{p} reported a successful sign-in, but did not publish a usable credential. Retry sign-in."
             )),
-            Ok(()) if adding => {
-                let (source, path) = source.as_ref().unwrap();
-                publish_added_at(&shared, &agent, source, &runner.cancel, Some(path)).await
-            }
+            Ok(()) if adding => match fold_into_existing(&shared, &agent) {
+                Some(folded) => folded.map(|account| existing = Some(account)),
+                None => {
+                    let (source, path) = source.as_ref().unwrap();
+                    publish_added_at(&shared, &agent, source, &runner.cancel, Some(path)).await
+                }
+            },
             other => other,
         };
         // Hold only adapter-start gates during restoration. Publish handoffs
@@ -1391,8 +1678,26 @@ fn start_login(
             )));
             return;
         };
-        match result {
-            Ok(()) => {
+        match (result, existing) {
+            (Ok(()), Some(existing)) => {
+                // No second account: the new directory was never registered.
+                if let Some(dir) = directory(&agent) {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                crate::credentials::record_success(&existing);
+                crate::auth::note_authenticated(&shared.auth, &existing.name);
+                runner.set(LoginStatus::Success(format!(
+                    "Signed in as {}, already connected as {}: that account now uses this sign-in. No second account was added.",
+                    identity(&existing).0,
+                    existing.name
+                )));
+            }
+            (Ok(()), None) => {
+                shared
+                    .headroom
+                    .lock()
+                    .unwrap()
+                    .set_login(&agent.name, login_key(&agent));
                 crate::credentials::record_success(&agent);
                 crate::auth::note_authenticated(&shared.auth, &agent.name);
                 for key in shared.target_keys_for_agent(&agent.name) {
@@ -1408,7 +1713,7 @@ fn start_login(
                     identity(&agent).0
                 )));
             }
-            Err(error) => {
+            (Err(error), _) => {
                 if adding && let Some(dir) = directory(&agent) {
                     let _ = std::fs::remove_dir_all(dir);
                 }
@@ -1760,6 +2065,7 @@ pub(crate) fn save_document(path: &Path, document: &Value) -> Result<Config, Str
     let yaml = serde_yaml::to_string(document).map_err(|e| e.to_string())?;
     let mut cfg = Config::from_yaml(&yaml).map_err(|e| e.to_string())?;
     cfg.source_path = Some(path.to_path_buf());
+    collapse_same_logins(&mut cfg);
     let stored = crate::project_config::for_write(path, document)?;
     let yaml = serde_yaml::to_string(&stored).map_err(|e| e.to_string())?;
     save_private(path, yaml.as_bytes())?;
@@ -2244,11 +2550,11 @@ async fn publish_added_at(
 }
 
 fn register(shared: &Arc<Shared>, agent: &AgentConfig) {
-    shared
-        .headroom
-        .lock()
-        .unwrap()
-        .register_agent(&agent.name, agent.budget_prompts_5h);
+    {
+        let mut headroom = shared.headroom.lock().unwrap();
+        headroom.register_agent(&agent.name, agent.budget_prompts_5h);
+        headroom.set_login(&agent.name, login_key(agent));
+    }
     let specs = crate::downstream::agent_targets(agent);
     shared.llm_proxy.register_agent(agent, &specs);
     let mut targets = shared.targets.lock().unwrap();
@@ -3098,5 +3404,237 @@ agents:
                 .iter()
                 .any(|a| a.name == agent.name)
         );
+    }
+
+    /// A Grok login in `dir`, keyed the way Grok 1.0.46 keys it: by issuer
+    /// and principal id. Token values are synthetic.
+    fn grok_login(dir: &Path, principal: &str, email: &str, refresh: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        let mut auth = serde_json::Map::new();
+        auth.insert(
+            format!("https://auth.x.ai::{principal}"),
+            serde_json::json!({
+                "key": "synthetic-access",
+                "refresh_token": refresh,
+                "create_time": "2026-11-01T00:00:00Z",
+                "email": email
+            }),
+        );
+        std::fs::write(dir.join("auth.json"), Value::Object(auth).to_string()).unwrap();
+    }
+
+    /// The `agents:` entry of a Grok account with its own directory.
+    fn grok_entry(name: &str, home: &Path, dir: &Path, priority: u32) -> String {
+        format!(
+            "  - name: {name}\n    account_priority: {priority}\n    command: {{type: stdio, command: grok, env: [{{name: HOME, value: {}}}, {{name: GROK_HOME, value: {}}}]}}\n    model_selection: {{type: config-option}}\n    models: [{{id: grok-4.7, cost_rank: 1}}]\n",
+            home.display(),
+            dir.display()
+        )
+    }
+
+    fn grok_agent(name: &str, home: &Path, dir: &Path) -> AgentConfig {
+        serde_yaml::from_str(
+            grok_entry(name, home, dir, 1)
+                .trim_start()
+                .trim_start_matches("- ")
+                .replace("\n    ", "\n")
+                .as_str(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn one_xai_principal_is_one_login_whatever_its_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let (a, b, c) = (home.join("a"), home.join("b"), home.join("c"));
+        grok_login(&a, "principal-1", "person@example.test", "r1");
+        grok_login(&b, "principal-1", "Person@Example.test", "r2");
+        grok_login(&c, "principal-2", "person@example.test", "r3");
+        let key = |name: &str, dir: &Path| login_key(&grok_agent(name, home, dir));
+        let first = key("grok@a", &a).expect("a signed-in Grok account has a login");
+        assert!(first.starts_with("grok:"), "{first}");
+        assert!(!first.contains("principal-1"), "the key is a fingerprint");
+        assert_eq!(key("grok@b", &b).as_deref(), Some(first.as_str()));
+        assert_ne!(
+            key("grok@c", &c).as_deref(),
+            Some(first.as_str()),
+            "another xAI user with the same email is another account"
+        );
+
+        // A legacy login carries no principal: its email is the identity.
+        let legacy = home.join("legacy");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(
+            legacy.join("auth.json"),
+            r#"{"https://accounts.x.ai/sign-in":{"key":"synthetic-access","email":"old@example.test"}}"#,
+        )
+        .unwrap();
+        assert!(key("grok@legacy", &legacy).is_some());
+
+        // A seat on the CLI's shared default directory groups with nothing.
+        grok_login(
+            &home.join(".grok"),
+            "principal-1",
+            "person@example.test",
+            "r4",
+        );
+        let default: AgentConfig = serde_yaml::from_str(&format!(
+            "name: grok\ncommand: {{type: stdio, command: grok, env: [{{name: HOME, value: {}}}]}}\nmodel_selection: {{type: config-option}}\nmodels: [{{id: grok-4.7, cost_rank: 1}}]\n",
+            home.display()
+        ))
+        .unwrap();
+        assert_eq!(login_key(&default), None);
+        // Neither does an account whose login cannot be read.
+        assert_eq!(key("grok@empty", &home.join("empty")), None);
+    }
+
+    #[test]
+    fn duplicates_are_distinct_directories_of_one_login_with_the_same_models() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let (x, y) = (home.join("x"), home.join("y"));
+        let mut other_models = grok_agent("grok@models", home, &y);
+        other_models.models.truncate(0);
+        let mut agents = vec![
+            grok_agent("grok@second", home, &y),
+            grok_agent("grok@shared", home, &x),
+            grok_agent("grok@first", home, &x),
+            other_models,
+        ];
+        agents[0].account_priority = Some(2);
+        agents[1].account_priority = Some(1);
+        agents[2].account_priority = Some(1);
+        agents[3].account_priority = Some(3);
+        let same = |_: &AgentConfig| Some("grok:same".to_string());
+        // `grok@shared` and `grok@first` share one directory: one seat already.
+        // `grok@models` serves other models. Only `grok@second` is a duplicate,
+        // of the first account in drain order.
+        assert_eq!(
+            same_login_duplicates(&agents, same),
+            [("grok@shared".to_string(), "grok@second".to_string())]
+        );
+        assert!(same_login_duplicates(&agents, |_| None).is_empty());
+    }
+
+    /// Two Grok entries signed in as one xAI login (the operator's case: one
+    /// login added twice), and a third, different login.
+    fn same_login_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().to_path_buf();
+        let accounts = home.join(".config/router-acp/accounts");
+        let (keep, dup, other) = (
+            accounts.join("grok@752d"),
+            accounts.join("grok@7cc4"),
+            accounts.join("grok@3d9b"),
+        );
+        grok_login(&keep, "principal-1", "person@example.test", "older");
+        grok_login(&dup, "principal-1", "person@example.test", "newer");
+        grok_login(&other, "principal-2", "other@example.test", "other");
+        // The duplicate holds the login's newest credential.
+        std::fs::File::options()
+            .write(true)
+            .open(keep.join("auth.json"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        let config = home.join("router.yaml");
+        std::fs::write(
+            &config,
+            format!(
+                "state_file: {}\nrouters:\n  static: {{candidate: grok@7cc4/grok-4.7}}\nagents:\n{}{}{}",
+                home.join("state.db").display(),
+                grok_entry("grok@752d", &home, &keep, 1),
+                grok_entry("grok@7cc4", &home, &dup, 2),
+                grok_entry("grok@3d9b", &home, &other, 3),
+            ),
+        )
+        .unwrap();
+        (root, config, keep, dup)
+    }
+
+    #[test]
+    fn one_login_loads_as_one_account() {
+        let (_root, config, _, _) = same_login_fixture();
+        let names: Vec<_> = Config::from_file(&config)
+            .unwrap()
+            .agents
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(names, ["grok@752d", "grok@3d9b"]);
+    }
+
+    #[test]
+    fn duplicates_merge_into_one_account_holding_the_newest_credential() {
+        let (_root, config, keep, dup) = same_login_fixture();
+        let newest = std::fs::read(dup.join("auth.json")).unwrap();
+        let report = merge_same_login_accounts(&config).unwrap();
+        assert_eq!(
+            report,
+            ["grok@7cc4: same login as grok@752d; merged into grok@752d"]
+        );
+        let saved = std::fs::read_to_string(&config).unwrap();
+        assert!(!saved.contains("grok@7cc4"), "{saved}");
+        assert!(saved.contains("grok@752d/grok-4.7"), "{saved}");
+        assert!(saved.contains("grok@3d9b"), "{saved}");
+        assert_eq!(std::fs::read(keep.join("auth.json")).unwrap(), newest);
+        assert!(!dup.exists(), "the duplicate's own directory is retired");
+        let names: Vec<_> = Config::from_file(&config)
+            .unwrap()
+            .agents
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(names, ["grok@752d", "grok@3d9b"]);
+        assert!(merge_same_login_accounts(&config).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_survivor_with_the_newer_credential_keeps_it() {
+        let (_root, config, keep, dup) = same_login_fixture();
+        std::fs::File::options()
+            .write(true)
+            .open(dup.join("auth.json"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
+        let own = std::fs::read(keep.join("auth.json")).unwrap();
+        merge_same_login_accounts(&config).unwrap();
+        assert_eq!(std::fs::read(keep.join("auth.json")).unwrap(), own);
+    }
+
+    #[tokio::test]
+    async fn signing_in_to_a_connected_login_updates_that_account() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let accounts = home.join(".config/router-acp/accounts");
+        let connected = accounts.join("grok@752d");
+        grok_login(&connected, "principal-1", "person@example.test", "old");
+        let config = home.join("router.yaml");
+        std::fs::write(
+            &config,
+            format!(
+                "state_file: {}\nagents:\n{}",
+                home.join("state.db").display(),
+                grok_entry("grok@752d", home, &connected, 1)
+            ),
+        )
+        .unwrap();
+        let shared = Shared::new(Config::from_file(&config).unwrap()).unwrap();
+
+        let again = accounts.join("grok@again");
+        grok_login(&again, "principal-1", "person@example.test", "fresh");
+        let fresh = std::fs::read(again.join("auth.json")).unwrap();
+        let existing = fold_into_existing(&shared, &grok_agent("grok@again", home, &again))
+            .expect("the login is already connected")
+            .unwrap();
+        assert_eq!(existing.name, "grok@752d");
+        assert_eq!(std::fs::read(connected.join("auth.json")).unwrap(), fresh);
+
+        let other = accounts.join("grok@other");
+        grok_login(&other, "principal-2", "other@example.test", "other");
+        assert!(fold_into_existing(&shared, &grok_agent("grok@other", home, &other)).is_none());
+        assert_eq!(shared.agent_configs().len(), 1, "no second account");
     }
 }

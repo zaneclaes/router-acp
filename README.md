@@ -343,6 +343,8 @@ A configuration directory may be shared between machines (a symlinked `~/.config
 
 `/login` → provider → **Add Account** works for every provider router-acp ships a preset for, even one the configuration does not list yet. The first account is saved as a bare `<provider>@<id>` entry, and the preset supplies the rest.
 
+One provider login is one account. An account's login is identified from its own directory: Grok's principal id (else its email), Claude's account and organization, Codex's subject and workspace, Antigravity's email. Kimi, and a seat on the CLI's shared default directory, have no identity and never group. If **Add Account** signs in to a login that is already connected, that account takes the new credential, and no second entry is added. If a configuration already lists one login in several directories with the same models, it loads as one account: the first in drain order. That account is the one shown in `account-status`, `/login`, `/usage` and `check-config`, and the only one routed or counted. The router's next start merges the duplicates on disk under the accounts lock. The survivor keeps the newest credential, and exact `<duplicate>/<model>` references point at it. The duplicate entries and their router-owned directories are removed only after the save. A limit or access-gate cordon that one directory of a login hits holds all of them.
+
 See [the advanced configuration example](examples/router-accounts.yaml) if you need to edit these values directly.
 
 **Moving accounts between machines.** For preset-backed accounts (`claude@…`, `codex@…`, `grok@…`),

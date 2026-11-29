@@ -1651,6 +1651,15 @@ fn grok_auth_key(value: &Value) -> Option<String> {
         .or_else(|| value.get(GROK_LOGIN).map(|_| GROK_LOGIN.to_string()))
 }
 
+/// The principal id that keys the current Grok login
+/// (`https://auth.x.ai::<principal>`): the signed-in xAI user, the same on
+/// every sign-in. A legacy login carries none.
+pub(crate) fn grok_principal(value: &Value) -> Option<String> {
+    let key = grok_auth_key(value)?;
+    let principal = key.strip_prefix(GROK_LOGIN_PREFIX)?.trim();
+    (!principal.is_empty()).then(|| principal.to_string())
+}
+
 fn is_current_grok_auth(key: &str, auth: &Value) -> bool {
     key.starts_with(GROK_LOGIN_PREFIX)
         && auth.as_object().is_some()

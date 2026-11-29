@@ -584,6 +584,11 @@ async fn run() -> anyhow::Result<()> {
                 Ok(report) => report.iter().for_each(|line| tracing::info!("{line}")),
                 Err(err) => tracing::warn!("{err}"),
             }
+            // Then each login is one account.
+            match router_acp::accounts::merge_same_login_accounts(&config) {
+                Ok(report) => report.iter().for_each(|line| tracing::info!("{line}")),
+                Err(err) => tracing::warn!("{err}"),
+            }
             let cfg = Config::from_file(&config)?;
             router_acp::local_state::migrate(&cfg);
             export_router_env(&config);
@@ -817,6 +822,11 @@ async fn run() -> anyhow::Result<()> {
                 .init();
             // Each seat owns its directory before anything reads its login.
             match router_acp::accounts::adopt_seat_directories(&config) {
+                Ok(report) => report.iter().for_each(|line| tracing::info!("{line}")),
+                Err(err) => tracing::warn!("{err}"),
+            }
+            // Then each login is one account.
+            match router_acp::accounts::merge_same_login_accounts(&config) {
                 Ok(report) => report.iter().for_each(|line| tracing::info!("{line}")),
                 Err(err) => tracing::warn!("{err}"),
             }

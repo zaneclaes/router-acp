@@ -129,6 +129,10 @@ pub fn apply(
         Ok(report) => report.iter().for_each(|line| eprintln!("{line}")),
         Err(e) => eprintln!("{e}"),
     }
+    match crate::accounts::merge_same_login_accounts(path) {
+        Ok(report) => report.iter().for_each(|line| eprintln!("{line}")),
+        Err(e) => eprintln!("{e}"),
+    }
     show(path)
 }
 
