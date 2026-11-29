@@ -339,6 +339,10 @@ Every seat is an account named `<agent>@<id>`, with a directory `~/.config/route
 
 A seat configured with no directory of its own still shares its CLI's directory. The router's next start makes it an account once. It copies the login into the new directory (readable only by you), so the native CLI stays signed in, and renames the seat's exact references in the configuration. From then on each side refreshes its own copy. A provider that rotates refresh tokens may later ask one of them to sign in again. A seat that already names a directory, such as an added account or a mounted volume, stays where it is. A seat configured with a directory outside the accounts folder keeps using that directory for its configuration too.
 
+A configuration directory may be shared between machines (a symlinked `~/.config/router-acp`) whose installed CLIs differ. Before starting a seat's adapter, the router checks that its program exists on this machine: a path that is an executable file, or a bare name found on the adapter's `PATH` (the router's own when the entry sets none). A seat whose program is missing is cordoned in this router process only, with the reason "`<program>` is not installed on this machine". Nothing is spawned, routing skips it, and nothing is written to the configuration or account state, so machines that have the CLI keep using the seat. Installing the CLI takes effect when the router restarts.
+
+`/login` → provider → **Add Account** works for every provider router-acp ships a preset for, even one the configuration does not list yet. The first account is saved as a bare `<provider>@<id>` entry, and the preset supplies the rest.
+
 See [the advanced configuration example](examples/router-accounts.yaml) if you need to edit these values directly.
 
 **Moving accounts between machines.** For preset-backed accounts (`claude@…`, `codex@…`, `grok@…`),
