@@ -419,6 +419,7 @@ async fn run_prompt(
         "sessionId": session_id,
         "text": text,
         "content": req.prompt,
+        "meta": req.meta,
         "model": model,
         "startedAtMs": started_at_ms,
         "blocks": serde_json::to_value(&req.prompt).unwrap_or_default(),

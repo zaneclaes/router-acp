@@ -58,12 +58,11 @@ pub const HOLD_MS: i64 = 30 * 60 * 1000;
 pub const RESUME_BACKOFF_SECS: [i64; 3] = [30, 120, 300];
 pub const SAME_FAILURE_LIMIT: u32 = 3;
 /// The prompt a worker that stopped early is resumed with.
-pub const CONTINUE_PROMPT: &str = "Your work is not finished: continue until its required checks \
-     pass and you record the finished receipt. Read your own branch build once; if it is still \
-     pending, use the repository's waiting handoff with its exact CI identity so the observer \
-     can wake you on a change. Never \
-     wait for a staging or production deploy: releases are the parent's, so a worker whose \
-     branch is pushed and green reports its artifact and hands back.";
+pub const CONTINUE_PROMPT: &str = "Please pick up where you left off. Run the required checks and record the \
+     finished receipt once they pass. Check your branch's CI once. If it is still pending, use the \
+     repository's waiting handoff and include the exact CI identity so the router can resume you \
+     when it changes. Once your branch is pushed and green, report your artifact and hand the work \
+     back to the parent. The parent handles staging and production, so you can stop there.";
 /// Handoff kinds that ask the parent for something only it can give. Any
 /// other ended attempt without a receipt (including `waiting`) is resumed.
 const PARENT_HANDOFFS: [&str; 7] = [
@@ -1318,7 +1317,7 @@ async fn resume_workers(shared: &Arc<Shared>, sid: &str, run: &PlannerRun, now: 
                     shared,
                     sid,
                     id,
-                    format!("{CONTINUE_PROMPT}\nAssigned scope: {}", work.spec.scope),
+                    format!("{CONTINUE_PROMPT}\n\nStay within the assigned scope: {}", work.spec.scope),
                 )
                 .await
             }

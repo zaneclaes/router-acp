@@ -341,7 +341,7 @@ fn tool_definition(catalogs: &[crate::config::McpCatalogConfig]) -> Value {
             "properties": {
                 "task": {
                     "type": "string",
-                    "description": "Complete, self-contained instructions for the subtask."
+                    "description": "Describe the task directly in plain language. Include the scope and how the worker should check its work."
                 },
                 "work_id": { "type": "string", "description": "Admitted durable planner work identity. Allocates an isolated workspace and preserves the child identity across attempts. Omit for lightweight delegation." },
                 "input_ids": {"type":"array","items":{"type":"string"},"description":"Original durable planner input receipts to deliver, including attachments."},
@@ -441,7 +441,7 @@ fn followup_tool_definition() -> Value {
                 "input_ids": {"type":"array","items":{"type":"string"},"description":"Original durable planner input receipts for this work owner."},
                 "message": {
                     "type": "string",
-                    "description": "The follow-up instruction for the sub-agent."
+                    "description": "Tell the worker what you want it to do next and what it should carry forward."
                 },
                 "background": {
                     "type": "boolean",
@@ -1643,7 +1643,7 @@ async fn begin_planner_attempt(
         },
     );
     args.classification_text = Some(args.task.clone());
-    args.task = format!("{instructions}\n[Assignment briefing]\n{}", args.task);
+    args.task = format!("{instructions}\n\nHere's what I'd like you to work on.\n\n{}", args.task);
     args.planner_identity = Some(identity.clone());
     args.planner_workspace = Some(workspace.path);
     args.planner_environment = workspace.environment;
@@ -3622,7 +3622,7 @@ pub async fn run_delegate_followup(
         scoped.planner_input_blocks = blocks;
         scoped.planner_receipt_ids = ids;
         scoped.message = format!(
-            "{context}\n[Parent correction or finish instruction]\n{}",
+            "{context}\n\nHere's what I'd like you to do next.\n\n{}",
             args.message
         );
         let result = run_delegate_followup_inner(shared, router_sid, scoped).await;

@@ -4398,7 +4398,7 @@ async fn background_planner_result_preserves_job_and_child_identity() {
                 serde_json::json!({"work_id": "work-1", "task": "SLEEP:4000", "background": true})
             );
             prompt_text(&cx, &sid, &task).await?;
-            wait_for_mock_prompt(&log, "[Assignment briefing]").await;
+            wait_for_mock_prompt(&log, "Here's what I'd like you to work on.").await;
             let text = agent_text(&observed, &sid);
             let job_id = regex::Regex::new(r"background delegate (b-[0-9a-f]+)")
                 .unwrap()
@@ -13764,14 +13764,14 @@ async fn epic_parent_children_keep_the_implementation_pool() {
             planner_admit_wire_prompt(),
         );
         prompt_text(&cx, &sid, &task).await?;
-        let events = wait_for_mock_prompt(&log, "[Assignment briefing]").await;
+        let events = wait_for_mock_prompt(&log, "Here's what I'd like you to work on.").await;
         let child = events
             .iter()
             .find(|event| {
                 event["event"] == "prompt"
                     && event["text"]
                         .as_str()
-                        .is_some_and(|text| text.contains("[Assignment briefing]"))
+                        .is_some_and(|text| text.contains("Here's what I'd like you to work on."))
             })
             .unwrap();
         assert_eq!(child["agent"], "work", "the child runs on implementation_candidates");
@@ -14570,7 +14570,12 @@ async fn planner_child_streaming_failure_fences_initial_and_followup_receipts() 
             "work_id": "work-1", "task": "TEXT:initial-child-answer", "input_ids": ["child-input"]
         }));
         prompt_text(&cx, &sid, &task).await?;
-        wait_for_mock_prompt(&log, "[Assignment briefing]").await;
+        let events = wait_for_mock_prompt(&log, "Here's what I'd like you to work on.").await;
+        assert!(events.iter().any(|event| {
+            event["text"].as_str().is_some_and(|text| text.contains("Here's what I'd like you to work on.\n\nTEXT:initial-child-answer"))
+                && event["meta"]["router_acp"]["agent_origin"] == true
+                && event["meta"]["router_acp"]["work_id"] == "work-1"
+        }));
         let run = router_acp::planner_workflow::load(&shared, &sid).unwrap().unwrap();
         assert!(!run.inputs["child-input"].delivered_to.contains("work-1"), "initial child receipt must remain pending");
         let delegate_id = shared.live_delegates.lock().unwrap().keys().next().cloned().unwrap();
@@ -14580,6 +14585,13 @@ async fn planner_child_streaming_failure_fences_initial_and_followup_receipts() 
                 "delegate_id": delegate_id, "message": format!("TEXT:{label}"), "input_ids": ["child-input"]
             }));
             prompt_text(&cx, &sid, &followup).await?;
+            let expected = format!("Here's what I'd like you to do next.\n\nTEXT:{label}");
+            let events = wait_for_mock_prompt(&log, &expected).await;
+            assert!(events.iter().any(|event| {
+                event["text"].as_str().is_some_and(|text| text.contains(&expected))
+                    && event["meta"]["router_acp"]["agent_origin"] == true
+                    && event["meta"]["router_acp"]["work_id"] == "work-1"
+            }));
             let delivered = || {
                 router_acp::planner_workflow::load(&shared, &sid).unwrap().unwrap().inputs["child-input"]
                     .delivered_to
@@ -14773,9 +14785,9 @@ async fn planner_durable_child_uses_account_qualified_runtime_and_generation() {
             planner_admit_wire_prompt(),
         );
         prompt_text(&cx, &sid, &task).await?;
-        let events = wait_for_mock_prompt(&log, "[Assignment briefing]").await;
+        let events = wait_for_mock_prompt(&log, "Here's what I'd like you to work on.").await;
         let event = events.iter().find(|event| event["event"] == "prompt"
-            && event["text"].as_str().is_some_and(|text| text.contains("[Assignment briefing]"))).unwrap();
+            && event["text"].as_str().is_some_and(|text| text.contains("Here's what I'd like you to work on."))).unwrap();
         assert_eq!(event["agent"], "claude@implementation");
         assert_eq!(event["model"], "sol");
         let route = shared.planner_child_routes.lock().unwrap().values().next().cloned().unwrap();
@@ -16871,7 +16883,7 @@ async fn planner_handoff_backstop_preserves_live_worker_over_the_wire() {
         let task = format!("{}MCP_CALL:router-delegate delegate_task {}", planner_admit_wire_prompt(),
             serde_json::json!({"work_id":"work-1","task":format!("WAIT_FILE:{}",release.display()),"background":true}));
         prompt_text(&cx, &sid, &task).await?;
-        wait_for_mock_prompt(&log, "[Assignment briefing]").await;
+        wait_for_mock_prompt(&log, "Here's what I'd like you to work on.").await;
         let before = router_acp::planner_workflow::load(&shared, &sid).unwrap().unwrap();
         let attempt = before.works["work-1"].attempt.as_ref().unwrap().id.clone();
         let pin = shared.with_session(&sid, |s| s.pin.clone()).flatten().unwrap();
@@ -17164,7 +17176,7 @@ async fn planner_shutdown_drains_a_live_worker_over_the_wire() {
             );
             prompt_text(&cx, &sid, &task).await?;
             // Hold the child at a controllable boundary, independent of host speed.
-            wait_for_mock_prompt(&log, "[Assignment briefing]").await;
+            wait_for_mock_prompt(&log, "Here's what I'd like you to work on.").await;
 
             let shutdown = |session: &str| {
                 agent_client_protocol::UntypedMessage::new(
