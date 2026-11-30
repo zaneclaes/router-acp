@@ -794,20 +794,25 @@ pub async fn evaluate(
                 &format!("tried evaluators: {}\n", attempts.join(", ")),
             );
         }
-        let Some(candidate) = first_eligible_candidate(shared, &pcfg.evaluator, class, &excluded)
-            .or_else(|| {
-                // Preferred pool empty/exhausted — any model is a valid evaluator.
-                if !widened_to_any {
-                    widened_to_any = true;
-                    tracing::info!(
-                        session = router_sid,
-                        preferred = ?pcfg.evaluator,
-                        "pre-class: preferred evaluators unavailable; widening to any eligible model"
-                    );
-                }
-                first_eligible_candidate(shared, &any_model, class, &excluded)
-            })
-        else {
+        let Some(candidate) = first_eligible_candidate(
+            shared,
+            &pcfg.evaluator,
+            class,
+            &excluded,
+            false,
+        )
+        .or_else(|| {
+            // Preferred pool empty/exhausted — any model is a valid evaluator.
+            if !widened_to_any {
+                widened_to_any = true;
+                tracing::info!(
+                    session = router_sid,
+                    preferred = ?pcfg.evaluator,
+                    "pre-class: preferred evaluators unavailable; widening to any eligible model"
+                );
+            }
+            first_eligible_candidate(shared, &any_model, class, &excluded, false)
+        }) else {
             break;
         };
         let cand_str = candidate.to_string();

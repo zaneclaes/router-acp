@@ -1326,6 +1326,13 @@ and listed by version. Each model is its exact provider API id (never an alias) 
 cost rank, pricing, wire capabilities, its own published benchmark evidence and the quality computed from
 that evidence alone. It is the one source of truth for model definitions.
 
+Antigravity defaults to `interactive_only: true`. User-directed ACP sessions can use it and
+delegate to eligible providers. The router excludes it from delegate workers, pre-classification,
+and planner coordinators. The same rule applies when a host marks an ACP session as a worker
+using `_meta.router_acp.session_role: "worker"`. For deployments with credentials and terms
+that permit external orchestration, set `providers.antigravity.interactive_only: false` in the
+router config.
+
 A router config changes those defaults in `providers:`, a map merged over them: mappings merge, lists and
 scalars replace, and its `models:` merge over the catalog by `id` (overriding a model's fields, or adding
 a model the catalog lacks). `agents:` lists the accounts: each inherits its provider's effective

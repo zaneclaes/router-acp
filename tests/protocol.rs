@@ -3658,6 +3658,30 @@ async fn a_planner_helper_without_a_cheaper_pool_member_is_not_an_outage() {
 }
 
 #[tokio::test]
+async fn interactive_only_provider_can_delegate_but_cannot_be_a_delegate() {
+    let state = temp_state_file("interactive-only-delegate");
+    let log = temp_log("interactive-only-delegate");
+    unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
+    let yaml = delegation_yaml(&state, &log, 3).replace(
+        "  - name: fancy\n",
+        "  - name: fancy\n    interactive_only: true\n",
+    ) + &agent_yaml("parent", &[("frontier", 5)], &[]);
+    run_test(yaml, async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=fancy/opus] delegate\nDELEGATE:fix button color").await?;
+        assert!(agent_text(&observed, &sid).contains("delegate:[delegated to cheap/haiku]"));
+
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=parent/frontier] delegate\nDELEGATE_HINT:fancy/opus\nDELEGATE:review").await?;
+        let text = agent_text(&observed, &sid);
+        assert!(text.contains("interactive_only excludes this provider from delegated work"), "{text}");
+        assert!(!text.contains("[delegated to fancy/opus]"), "{text}");
+        Ok(())
+    }).await;
+}
+
+#[tokio::test]
 async fn delegate_task_routes_to_lower_cost_candidate() {
     let state = temp_state_file("delegate");
     let log = temp_log("delegate");
@@ -12780,6 +12804,61 @@ fn coordinator_yaml(name: &str, preclass: &str, extra: &str, sol_env: &[(&str, &
 
 const IMPL_READY_PRECLASS: &str = r#"{"routing":{"task_class":"BugFix","complexity":0.5,"confidence":0.9,"reason":"review"},"planner_phase":{"phase":"implementation","confidence":0.9,"plan_ready":true,"reason":"plan is ready"}}"#;
 const PLANNING_PRECLASS: &str = r#"{"routing":{"task_class":"BugFix","complexity":0.5,"confidence":0.9,"reason":"plan"},"planner_phase":{"phase":"planning","confidence":0.9,"plan_ready":false,"reason":"needs a plan"}}"#;
+
+#[tokio::test]
+async fn interactive_only_routes_interactive_sessions_but_not_coordinators_or_workers() {
+    let yaml = coordinator_yaml("interactive-only", PLANNING_PRECLASS, "", &[]).replace(
+        "  - name: plan\n",
+        "  - name: plan\n    interactive_only: true\n",
+    );
+    run_test(yaml, async |cx, observed| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        prompt_text(&cx, &sid, "[router: candidate=plan/sol] hello").await?;
+        assert!(agent_text(&observed, &sid).contains("echo:sol:hello"));
+
+        let coordinator = new_coordinator_session(&cx).await?;
+        let error =
+            coordinator_prompt(&cx, &coordinator, "[router: candidate=plan/sol] coordinate")
+                .await
+                .expect_err("explicit picks cannot bypass automation policy");
+        assert!(
+            format!("{error:?}").contains("interactive_only"),
+            "{error:?}"
+        );
+
+        let worker = cx
+            .send_request(
+                NewSessionRequest::new(std::env::temp_dir()).meta(
+                    serde_json::json!({"router_acp": {"session_role": "worker"}})
+                        .as_object()
+                        .cloned(),
+                ),
+            )
+            .block_task()
+            .await?
+            .session_id
+            .0
+            .to_string();
+        let error = prompt_text(&cx, &worker, "[router: candidate=plan/sol] implement")
+            .await
+            .expect_err("a host worker cannot use restricted providers");
+        assert!(
+            format!("{error:?}").contains("interactive_only"),
+            "{error:?}"
+        );
+
+        let error = coordinator_prompt(&cx, &sid, "coordinate after interactive use")
+            .await
+            .expect_err("a previously interactive pin cannot coordinate");
+        assert!(
+            format!("{error:?}").contains("interactive_only"),
+            "{error:?}"
+        );
+        Ok(())
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn coordinator_ignores_implementation_preclass_directive_and_prose() {

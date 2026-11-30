@@ -26,6 +26,8 @@ pub struct SessionConfig {
     run_label: Option<String>,
     planner_phase: Option<PlannerPhase>,
     coordinator: bool,
+    #[serde(default)]
+    external_worker: bool,
     preclass_done: bool,
     preclass_profile: Option<crate::classifier::TaskProfile>,
     required_mcp_capabilities: Vec<String>,
@@ -64,6 +66,7 @@ impl SessionConfig {
             run_label: s.run_label.clone(),
             planner_phase: s.planner_phase,
             coordinator: s.coordinator,
+            external_worker: s.external_worker,
             preclass_done: s.preclass_done,
             preclass_profile: s.preclass_profile.clone(),
             required_mcp_capabilities: s.required_mcp_capabilities.clone(),
@@ -95,6 +98,7 @@ impl SessionConfig {
         s.run_label = self.run_label;
         s.planner_phase = self.planner_phase;
         s.coordinator = self.coordinator;
+        s.external_worker = self.external_worker;
         s.preclass_done = self.preclass_done;
         s.preclass_profile = self.preclass_profile;
         s.required_mcp_capabilities = self.required_mcp_capabilities;

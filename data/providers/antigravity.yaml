@@ -27,6 +27,8 @@
 #     `effort_levels` (only the levels the model really has, each sent under
 #     its own name; `effort_mapping` exists only to rename one), plus `coding_tier`/`coding_percentile`.
 provider: antigravity
+# Consumer sign-in supports interactive ACP, with external orchestration excluded.
+interactive_only: true
 # Google's Antigravity CLI is itself an ACP agent (`agy acp`). It replaced
 # Gemini CLI, which stopped working on 2026-06-18. Each account's state lives
 # under the directory `--gemini-dir` names (there is no environment variable).

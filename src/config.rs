@@ -1021,6 +1021,9 @@ pub struct AgentConfig {
     /// global limit applies.
     #[serde(default)]
     pub max_delegates: Option<usize>,
+    /// Allow user-directed sessions but exclude this agent from automated orchestration.
+    #[serde(default)]
+    pub interactive_only: bool,
     /// Independently authenticated instances of this adapter. Expanded into
     /// `name@account` agents before validation; empty keeps the original agent.
     #[serde(default)]
@@ -3280,6 +3283,19 @@ agents:
                 .any(|e| e.name == "CODEX_HOME" && e.value.ends_with("/accounts/codex@one"))
         );
         assert_eq!(cfg.agents[1].lineage.as_deref(), Some("xai"));
+    }
+
+    #[test]
+    fn interactive_only_resolves_from_provider_defaults_and_overrides() {
+        let cfg = Config::from_yaml("agents:\n- name: antigravity@work\n- name: codex\n").unwrap();
+        assert!(cfg.agents[0].interactive_only);
+        assert!(!cfg.agents[1].interactive_only);
+
+        let cfg = Config::from_yaml(
+            "providers:\n  antigravity:\n    interactive_only: false\nagents:\n- name: antigravity@work\n",
+        )
+        .unwrap();
+        assert!(!cfg.agents[0].interactive_only);
     }
 
     #[test]
