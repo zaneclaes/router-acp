@@ -78,7 +78,10 @@ pub(crate) struct PromptActivity {
 
 impl PromptActivity {
     pub(crate) fn client(shared: &Arc<Shared>, sid: &str) -> Self {
-        shared.with_session(sid, |s| s.prompt_activity += 1);
+        shared.with_session(sid, |s| {
+            s.prompt_activity += 1;
+            s.prompt_epoch = s.prompt_epoch.wrapping_add(1);
+        });
         Self {
             shared: shared.clone(),
             sid: sid.into(),
@@ -100,6 +103,7 @@ impl PromptActivity {
                     return false;
                 }
                 s.prompt_activity += 1;
+                s.prompt_epoch = s.prompt_epoch.wrapping_add(1);
                 s.planner_wake_active = true;
                 s.cancelled = false;
                 true

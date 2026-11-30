@@ -1555,6 +1555,14 @@ Automated protocol tests cover a scripted mock downstream (see [Development](#de
 | goose / Zed | grok (`@xai-official/grok`) | Native ACP: `command: grok`, `args: ["agent"]`, `spawn-config` template `["--model", "${model_id}", "stdio"]`. Auth via `grok login`; confirm ids with `grok models`. |
 | goose / Zed | kimi (Moonshot `kimi-cli`) | Native ACP: `command: kimi`, no base args, `spawn-config` template `["--model", "${model_id}", "acp"]` (`--model` is a global flag, so it precedes `acp`). Auth via `kimi login` (browser OAuth, auto-configures model ids). |
 | goose / Zed | antigravity (Google `agy`) | Native ACP: `command: agy`, args `["acp", "--disable-telemetry"]`, `config-option` model and `thought_level` effort. The router appends `--gemini-dir <dir>` and sets `AGY_CLI_DISABLE_AUTO_UPDATE=1`. Auth via `agy acp --login` (Google URL, then paste the code or landing URL). |
+
+When an adapter rejects a client's live `_session/steering` request as unsupported
+(including Antigravity 1.5.20), the router cancels that session's current turn and
+returns `outcome: declined`. Kory retains the message and sends it as the next
+`session/prompt` in the same conversation. This prevents long-running turns from
+holding follow-ups indefinitely. The interruption is disclosed, and the next
+prompt explains that interrupted tools are not an operator refusal. Other sessions
+and non-interrupting `send-input` delivery keep running normally.
 | any | mixed Claude + Codex, auth-pending at startup | Authenticate via the namespaced method ids. |
 | any | single-candidate config | Passthrough; startup logs "routing and delegation are inert". |
 
