@@ -81,6 +81,19 @@ impl CandidateId {
         }
         Some(Self::new(agent, model))
     }
+
+    pub(crate) fn matches(&self, pattern: &str) -> bool {
+        pattern.eq_ignore_ascii_case(&self.agent)
+            || crate::presets::gemini_agent_alias(&self.agent)
+                .is_some_and(|alias| pattern.eq_ignore_ascii_case(&alias))
+            || self.matches_glob(pattern)
+    }
+
+    pub(crate) fn matches_glob(&self, pattern: &str) -> bool {
+        glob_match(pattern, &self.to_string())
+            || crate::presets::gemini_agent_alias(&self.agent)
+                .is_some_and(|alias| glob_match(pattern, &format!("{alias}/{}", self.model)))
+    }
 }
 
 impl fmt::Display for CandidateId {
@@ -419,10 +432,7 @@ pub const BUILTIN_PROVIDERS: [(&str, &str); 5] = [
     ("codex", include_str!("../data/providers/codex.yaml")),
     ("grok", include_str!("../data/providers/grok.yaml")),
     ("kimi", include_str!("../data/providers/kimi.yaml")),
-    (
-        "antigravity",
-        include_str!("../data/providers/antigravity.yaml"),
-    ),
+    ("gemini", include_str!("../data/providers/gemini.yaml")),
 ];
 pub const QUALITY_MIN: f64 = 0.5;
 pub const QUALITY_MAX: f64 = 3.5;
@@ -708,10 +718,14 @@ impl ModelRow {
             Some((provider, model)) => (Some(provider), model),
             None => (self.provider.as_deref(), reference),
         };
-        table
-            .rows
-            .iter()
-            .find(|row| row.answers_to(model) && row.provider.as_deref() == provider)
+        table.rows.iter().find(|row| {
+            row.answers_to(model)
+                && row
+                    .provider
+                    .as_deref()
+                    .map(crate::presets::canonical_provider)
+                    == provider.map(crate::presets::canonical_provider)
+        })
     }
 
     /// Whether `model` names this row's model exactly.
@@ -755,7 +769,7 @@ mod tests {
     #[test]
     fn every_supported_model_has_an_exact_row() {
         let cfg = crate::config::Config::from_yaml(
-            "agents:\n- name: claude\n- name: codex\n- name: grok\n- name: kimi\n- name: antigravity\n",
+            "agents:\n- name: claude\n- name: codex\n- name: grok\n- name: kimi\n- name: gemini\n",
         )
         .unwrap();
         let table = ScoreTable::builtin();

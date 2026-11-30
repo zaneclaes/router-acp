@@ -154,11 +154,21 @@ fn merge_values(base: &mut Value, overlay: Value, key: &str, remove_nulls: bool)
         }
         (Value::Array(base), Value::Array(overlay)) if named(key) => {
             for value in overlay {
-                if let Some(existing) = base
-                    .iter_mut()
-                    .find(|v| name(&value).is_some() && name(v) == name(&value))
-                {
+                let index = name(&value).and_then(|offered| {
+                    base.iter()
+                        .position(|v| name(v) == Some(offered))
+                        .or_else(|| {
+                            let alias = (key == "agents")
+                                .then(|| crate::presets::gemini_agent_alias(offered))
+                                .flatten()?;
+                            base.iter().position(|v| name(v) == Some(&alias))
+                        })
+                });
+                if let Some(index) = index {
+                    let existing = &mut base[index];
+                    let saved_name = existing["name"].clone();
                     merge_values(existing, value, "", remove_nulls);
+                    existing["name"] = saved_name;
                 } else {
                     base.push(value);
                 }
@@ -260,6 +270,30 @@ pub(crate) fn lock_paths(path: &Path) -> Result<Vec<PathBuf>, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn gemini_project_entry_overlays_the_existing_legacy_seat() {
+        let mut effective = json!({"agents":[
+            {"name":"antigravity@work", "account_priority": 2},
+            {"name":"antigravity", "account_priority": 1}
+        ],"providers":{"antigravity":{"interactive_only":false,"budget_prompts_5h":42}}});
+        merge(
+            &mut effective,
+            json!({"agents":[{"name":"gemini","preference":0.1}],
+            "providers":{"gemini":{"budget_prompts_5h":43}}}),
+            "",
+        );
+        assert_eq!(effective["agents"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            effective["agents"][1],
+            json!({
+                "name":"antigravity", "account_priority": 1, "preference": 0.1
+            })
+        );
+        let cfg = crate::config::Config::from_yaml(&effective.to_string()).unwrap();
+        assert!(!cfg.agents[1].interactive_only);
+        assert_eq!(cfg.agents[1].budget_prompts_5h, 43);
+    }
 
     #[test]
     fn overlays_merge_accounts_and_settings_without_freezing_inherited_values() {

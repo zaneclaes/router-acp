@@ -51,7 +51,7 @@ goose / Zed ──ACP──▶ router-acp ──ACP──▶ claude-agent-acp   
                           │
                           ├──────ACP──▶ kimi acp              (kimi/kimi-k2)
                           │
-                          └──────ACP──▶ agy acp               (antigravity/gemini-4-neon)
+                          └──────ACP──▶ agy acp               (gemini/gemini-4-neon)
 ```
 
 Every new conversation is pinned to the best **candidate** — an `(agent, model)` pair like `claude/sonnet`. Candidates don't have to span providers (one adapter exposing several models yields several candidates), and a single-candidate config is a valid passthrough, with routing and delegation simply inert.
@@ -283,7 +283,7 @@ Manage logins
 2. codex (2 accounts)
 3. grok (0 accounts)
 4. kimi (0 accounts)
-5. antigravity (0 accounts)
+5. gemini (0 accounts)
 6. MCP accounts
 ```
 
@@ -1182,7 +1182,7 @@ OAuth error codes only.
 
 ## Configuration reference
 
-See [`examples/router-full.yaml`](examples/router-full.yaml) for a complete annotated example, or [`examples/router-preferred.yaml`](examples/router-preferred.yaml) for a real four-agent (Claude/Codex/Grok/Kimi) starting config; `- name: antigravity` adds Antigravity from its preset.
+See [`examples/router-full.yaml`](examples/router-full.yaml) for a complete annotated example, or [`examples/router-preferred.yaml`](examples/router-preferred.yaml) for a real four-agent (Claude/Codex/Grok/Kimi) starting config; `- name: gemini` adds Gemini from its preset.
 
 > **Migration note.** The `orchestration:` block was removed. A config that still has one fails to load with: "`orchestration` was removed: auto-orchestration is superseded by the `planner` router (`router: planner`, ROUTERS.md). Delete the `orchestration:` block." Delete the block; for plan-then-implement routing use [`router: planner`](ROUTERS.md#planner--two-phase-routing-plan--implement).
 
@@ -1320,18 +1320,21 @@ rejections still cordon the model.
 ### Agents & models
 
 **Providers and models.** `data/providers/<name>.yaml` defines each provider router-acp supports
-(`claude`, `codex`, `grok`, `kimi`, `antigravity`): its default agent settings (command, model selection, usage source,
+(`claude`, `codex`, `grok`, `kimi`, `gemini`): its default agent settings (command, model selection, usage source,
 LLM-proxy upstream, mode map, auth probe, lineage, budget) and every model it supports, grouped by family
 and listed by version. Each model is its exact provider API id (never an alias) with its display name,
 cost rank, pricing, wire capabilities, its own published benchmark evidence and the quality computed from
 that evidence alone. It is the one source of truth for model definitions.
 
-Antigravity defaults to `interactive_only: true`. User-directed ACP sessions can use it and
+Gemini defaults to `interactive_only: true`. User-directed ACP sessions can use it and
 delegate to eligible providers. The router excludes it from delegate workers, pre-classification,
 and planner coordinators. The same rule applies when a host marks an ACP session as a worker
 using `_meta.router_acp.session_role: "worker"`. For deployments with credentials and terms
-that permit external orchestration, set `providers.antigravity.interactive_only: false` in the
-router config.
+that permit external orchestration, set `providers.gemini.interactive_only: false` in the
+router config. Existing `providers.antigravity` settings still load. If both
+provider keys appear, Gemini settings take precedence and the old key fills
+missing fields. Existing `antigravity@<account>` names keep their credential
+directories and still resolve in saved sessions and model references.
 
 A router config changes those defaults in `providers:`, a map merged over them: mappings merge, lists and
 scalars replace, and its `models:` merge over the catalog by `id` (overriding a model's fields, or adding
@@ -1561,7 +1564,7 @@ Automated protocol tests cover a scripted mock downstream (see [Development](#de
 | goose / Zed | codex-acp | Use `spawn-config` with `CODEX_CONFIG` per model. |
 | goose / Zed | grok (`@xai-official/grok`) | Native ACP: `command: grok`, `args: ["agent"]`, `spawn-config` template `["--model", "${model_id}", "stdio"]`. Auth via `grok login`; confirm ids with `grok models`. |
 | goose / Zed | kimi (Moonshot `kimi-cli`) | Native ACP: `command: kimi`, no base args, `spawn-config` template `["--model", "${model_id}", "acp"]` (`--model` is a global flag, so it precedes `acp`). Auth via `kimi login` (browser OAuth, auto-configures model ids). |
-| goose / Zed | antigravity (Google `agy`) | Native ACP: `command: agy`, args `["acp", "--disable-telemetry"]`, `config-option` model and `thought_level` effort. The router appends `--gemini-dir <dir>` and sets `AGY_CLI_DISABLE_AUTO_UPDATE=1`. Auth via `agy acp --login` (Google URL, then paste the code or landing URL). |
+| goose / Zed | gemini (Google `agy`) | Native ACP: `command: agy`, args `["acp", "--disable-telemetry"]`, `config-option` model and `thought_level` effort. The router appends `--gemini-dir <dir>` and sets `AGY_CLI_DISABLE_AUTO_UPDATE=1`. Auth via `agy acp --login` (Google URL, then paste the code or landing URL). |
 
 When an adapter rejects a client's live `_session/steering` request as unsupported
 (including Antigravity 1.5.20), the router cancels that session's current turn and

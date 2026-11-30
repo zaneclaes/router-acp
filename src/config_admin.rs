@@ -222,6 +222,7 @@ pub fn reserve_shadow(path: &Path, account: &str, overlay: &Path) -> Option<Valu
 /// Order one provider's accounts, first drained first. `accounts` must name
 /// every connected account of that provider exactly once.
 pub fn set_order(path: &Path, group: &str, accounts: &[String]) -> Result<Value, AdminError> {
+    let group = crate::presets::canonical_provider(group);
     edit_accounts(path, |doc, cfg| {
         let mut current: Vec<&str> = cfg
             .agents
@@ -275,8 +276,8 @@ fn entry_provider(entry: &Value) -> Option<&'static str> {
         _ => {}
     }
     let name = entry.get("name").and_then(Value::as_str)?;
-    let base = name.split('@').next()?;
-    ["claude", "codex", "grok", "kimi", "antigravity"]
+    let base = crate::presets::canonical_provider(name.split('@').next()?);
+    ["claude", "codex", "grok", "kimi", "gemini"]
         .into_iter()
         .find(|p| *p == base)
         .or_else(|| {
@@ -286,7 +287,7 @@ fn entry_provider(entry: &Value) -> Option<&'static str> {
                 "codex-acp" => Some("codex"),
                 "grok" => Some("grok"),
                 "kimi" => Some("kimi"),
-                "agy" => Some("antigravity"),
+                "agy" => Some("gemini"),
                 _ => None,
             }
         })
@@ -326,8 +327,17 @@ fn keep_router_accounts(proposed: &mut Value, live: &Value) {
             .iter()
             .find(|a| name_of(a) == Some(name))
             .or_else(|| {
+                let alias = crate::presets::gemini_agent_alias(name)?;
+                (!live_named(&alias)).then_some(())?;
+                offered.iter().find(|a| name_of(a) == Some(&alias))
+            })
+            .or_else(|| {
                 let former = former.filter(|base| !live_named(base))?;
-                offered.iter().find(|a| name_of(a) == Some(former))
+                offered.iter().find(|a| {
+                    name_of(a).is_some_and(|offered| {
+                        crate::presets::same_agent_name(offered, former) && !live_named(offered)
+                    })
+                })
             });
         let Some(offer) = offer.and_then(Value::as_object) else {
             agents.push(current.clone());
@@ -595,5 +605,23 @@ mod tests {
             set_order(&path, "claude", &["claude@a".into()]),
             Err(AdminError::Conflict(_))
         ));
+    }
+
+    #[test]
+    fn gemini_order_accepts_the_legacy_provider_without_renaming_seats() {
+        let (_dir, path) = fixture(&format!(
+            "{}{}",
+            agent("antigravity@work", ""),
+            agent("gemini@personal", ""),
+        ));
+        let accounts = ["gemini@personal".into(), "antigravity@work".into()];
+        for provider in ["gemini", "antigravity"] {
+            set_order(&path, provider, &accounts).unwrap();
+            let agents = &doc(&path)["agents"];
+            assert_eq!(agents[0]["name"], "antigravity@work");
+            assert_eq!(agents[0]["account_priority"], 2);
+            assert_eq!(agents[1]["name"], "gemini@personal");
+            assert_eq!(agents[1]["account_priority"], 1);
+        }
     }
 }
