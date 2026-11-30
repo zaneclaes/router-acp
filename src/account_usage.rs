@@ -42,10 +42,8 @@ pub fn status(config: &crate::config::Config) -> Value {
             .and_then(|s| crate::window_capacity::read(agent, &s.account)).as_ref());
         // Still on the provider CLI's own directory, shared with that CLI.
         let shared_directory = match (crate::credentials::directory(agent), agent.env_var("HOME"), provider) {
-            (Some(dir), Some(home), Some(p)) => {
-                let cli = if p == "antigravity" { "gemini" } else { p };
-                dir == std::path::Path::new(&home).join(format!(".{cli}"))
-            }
+            (Some(dir), Some(home), Some(p)) =>
+                dir == std::path::Path::new(&home).join(format!(".{p}")),
             _ => false,
         };
         serde_json::json!({"id":agent.name,"provider":provider,
@@ -269,8 +267,8 @@ fn account_lines(shared: &Arc<Shared>, agent: &AgentConfig) -> Vec<String> {
         }
         return lines;
     }
-    if provider == "antigravity" {
-        lines.push(ANTIGRAVITY_NO_USAGE.to_string());
+    if provider == "gemini" {
+        lines.push(GEMINI_NO_USAGE.to_string());
         return lines;
     }
 
@@ -285,7 +283,7 @@ fn account_lines(shared: &Arc<Shared>, agent: &AgentConfig) -> Vec<String> {
     lines
 }
 
-const ANTIGRAVITY_NO_USAGE: &str = "numeric usage unavailable; Antigravity exposes no usage meter";
+const GEMINI_NO_USAGE: &str = "numeric usage unavailable; Gemini exposes no usage meter";
 
 /// Format a provider payload without exposing arbitrary JSON fields.
 ///
@@ -296,7 +294,7 @@ pub fn format_payload(provider: &str, payload: &Value) -> String {
         "claude" => format_claude(payload),
         "codex" => format_codex(payload),
         "grok" => "numeric usage unavailable; Grok exposes a binary access gate".to_string(),
-        "antigravity" => ANTIGRAVITY_NO_USAGE.to_string(),
+        "gemini" => GEMINI_NO_USAGE.to_string(),
         _ => "numeric usage unavailable for this provider".to_string(),
     }
 }
@@ -813,7 +811,7 @@ fn provider_order(provider: &str) -> u8 {
         "codex" => 1,
         "grok" => 2,
         "kimi" => 3,
-        "antigravity" => 4,
+        "gemini" => 4,
         _ => 5,
     }
 }
@@ -991,9 +989,9 @@ mod tests {
             format_payload("grok", &json!({"percent": 99})).contains("numeric usage unavailable")
         );
         assert_eq!(
-            format_payload("antigravity", &json!({})),
-            "numeric usage unavailable; Antigravity exposes no usage meter"
+            format_payload("gemini", &json!({})),
+            "numeric usage unavailable; Gemini exposes no usage meter"
         );
-        assert!(provider_order("kimi") < provider_order("antigravity"));
+        assert!(provider_order("kimi") < provider_order("gemini"));
     }
 }

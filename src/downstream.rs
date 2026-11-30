@@ -274,7 +274,7 @@ pub async fn start_downstream(shared: &Arc<Shared>, key: &ProcessKey) -> Result<
             let runtime = crate::credentials::runtime(agent, &mut acp_agent.env)
                 .await
                 .map_err(|message| AcpError::internal_error().data(message))?;
-            if crate::accounts::provider(agent) == Some("antigravity") {
+            if crate::accounts::provider(agent) == Some("gemini") {
                 let args = crate::credentials::gemini_dir_args(&acp_agent.env);
                 acp_agent.args.extend(args);
             }
@@ -952,13 +952,13 @@ agents:
     command: { type: stdio, command: /bin/sh }
     model_selection: { type: config-option }
     models: [{ id: opus, cost_rank: 3 }]
-  - name: antigravity
+  - name: gemini
     command: { type: stdio, command: router-acp-test-absent-cli }
     model_selection: { type: config-option }
     models: [{ id: gemini-4-neon, cost_rank: 4 }]
 "#;
         let shared = Shared::new(Config::from_yaml(yaml).unwrap()).unwrap();
-        let missing = ProcessKey("antigravity".into());
+        let missing = ProcessKey("gemini".into());
         let err = start_downstream(&shared, &missing).await.unwrap_err();
         assert!(format!("{err:?}").contains("not installed on this machine"));
         let status = |agent: &str| {
@@ -973,13 +973,13 @@ agents:
                 .clone()
         };
         assert!(matches!(
-            status("antigravity"),
+            status("gemini"),
             CandidateStatus::Invalid(reason)
                 if reason == "`router-acp-test-absent-cli` is not installed on this machine"
         ));
         // A process death never revives a seat the machine cannot run.
         shared.mark_target_dead(&missing, "exited");
-        assert!(matches!(status("antigravity"), CandidateStatus::Invalid(_)));
+        assert!(matches!(status("gemini"), CandidateStatus::Invalid(_)));
         // The installed seat is untouched (it fails later only for want of an
         // upstream connection, never as missing).
         let err = start_downstream(&shared, &ProcessKey("claude".into()))

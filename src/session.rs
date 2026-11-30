@@ -1303,10 +1303,7 @@ impl Shared {
     /// `routers.planner.planning_candidates` glob.
     pub fn in_planning_pool(&self, target: &CandidateId) -> bool {
         let patterns = &self.cfg.routers.planner.planning_candidates;
-        let key = target.to_string();
-        patterns
-            .iter()
-            .any(|p| crate::candidate::glob_match(p, &key))
+        patterns.iter().any(|p| target.matches_glob(p))
     }
 
     pub fn with_session<R>(
@@ -1391,6 +1388,14 @@ impl Shared {
     /// priority still decides. An exact id, or a reference nothing matches, is
     /// returned unchanged.
     pub fn seat_for(&self, reference: &CandidateId) -> CandidateId {
+        if let Some(alias) = crate::presets::gemini_agent_alias(&reference.agent) {
+            let agents = self.agent_configs();
+            if !agents.iter().any(|agent| agent.name == reference.agent)
+                && agents.iter().any(|agent| agent.name == alias)
+            {
+                return CandidateId::new(alias, &reference.model);
+            }
+        }
         if reference.agent.contains('@')
             || self
                 .candidate_view_revivable(
@@ -1405,7 +1410,10 @@ impl Shared {
         self.eligible_views_revivable(&RequiredCaps::default(), TaskClass::CodingGeneral)
             .into_iter()
             .filter(|v| {
-                v.id.agent.split('@').next() == Some(reference.agent.as_str())
+                v.id.agent
+                    .split('@')
+                    .next()
+                    .is_some_and(|base| crate::presets::same_agent_name(base, &reference.agent))
                     && v.id.model == reference.model
             })
             .min_by_key(|v| v.config_index)
@@ -1439,8 +1447,9 @@ impl Shared {
             .iter()
             .enumerate()
             .filter(|(_, agent)| {
-                agent.name.split_once('@').map(|(base, _)| base) == Some(reference.agent.as_str())
-                    && agent.models.iter().any(|model| model.id == reference.model)
+                agent.name.split_once('@').is_some_and(|(base, _)| {
+                    crate::presets::same_agent_name(base, &reference.agent)
+                }) && agent.models.iter().any(|model| model.id == reference.model)
             })
             .min_by_key(|(index, agent)| (agent.account_priority.unwrap_or(u32::MAX), *index))
             .map(|(_, agent)| CandidateId::new(&agent.name, &reference.model))
@@ -4377,10 +4386,7 @@ fn is_session_new_timeout(msg: &str) -> bool {
 }
 
 fn is_excluded(candidate: &CandidateId, patterns: &[String]) -> bool {
-    let full = candidate.to_string();
-    patterns
-        .iter()
-        .any(|p| p.eq_ignore_ascii_case(&candidate.agent) || crate::candidate::glob_match(p, &full))
+    patterns.iter().any(|p| candidate.matches(p))
 }
 
 /// Why each planning-pool candidate is out of an empty coordinator pool, one
@@ -8819,8 +8825,7 @@ fn adopt_capacity_substitute(shared: &Arc<Shared>, router_sid: &str, failed: &Ca
 /// True when `pattern` (an exact `agent/model` id, a glob like `*opus*`, or a
 /// bare agent name) designates `candidate`.
 pub(crate) fn candidate_matches(pattern: &str, candidate: &CandidateId) -> bool {
-    pattern.eq_ignore_ascii_case(&candidate.agent)
-        || crate::candidate::glob_match(pattern, &candidate.to_string())
+    candidate.matches(pattern)
 }
 
 fn view_matches(pattern: &str, view: &CandidateView) -> bool {
@@ -14194,6 +14199,10 @@ agents:
         assert!(candidate_matches("claude", &id)); // bare agent
         assert!(!candidate_matches("*gpt-5.5*", &id));
         assert!(!candidate_matches("codex", &id));
+        let gemini = CandidateId::new("gemini@work", "gemini-4-neon");
+        assert!(candidate_matches("antigravity@work/gemini-4-neon", &gemini));
+        assert!(candidate_matches("antigravity@*/*", &gemini));
+        assert!(!candidate_matches("antigravity@other/*", &gemini));
     }
 
     #[test]

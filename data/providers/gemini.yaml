@@ -1,6 +1,6 @@
-# The antigravity provider: the defaults every `antigravity` agent inherits (an agent entry in a
+# The gemini provider: the defaults every `gemini` agent inherits (an agent entry in a
 # router config states only what it changes: mappings merge, lists and scalars
-# replace) and the one definition of every Antigravity (Gemini) model the router supports.
+# replace) and the one definition of every Gemini model the router supports.
 #
 # `cache_ratio` and `discovery` are not agent settings; the model updater reads
 # them (docs/model-updater.md). `cache_ratio` prices a cache rate a model leaves
@@ -26,7 +26,7 @@
 #     `max_output_tokens`, `adaptive_thinking`, `effort`, `system_turns`,
 #     `effort_levels` (only the levels the model really has, each sent under
 #     its own name; `effort_mapping` exists only to rename one), plus `coding_tier`/`coding_percentile`.
-provider: antigravity
+provider: gemini
 # Consumer sign-in supports interactive ACP, with external orchestration excluded.
 interactive_only: true
 # Google's Antigravity CLI is itself an ACP agent (`agy acp`). It replaced

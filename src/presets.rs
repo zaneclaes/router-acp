@@ -82,6 +82,7 @@ fn merge_models(own: Vec<Value>, catalog: Vec<Value>) -> Vec<Value> {
 /// The default agent settings for `provider` in `data/providers/`, when
 /// router-acp ships them, its `models:` the provider's catalog rows.
 pub fn preset(provider: &str) -> Option<Value> {
+    let provider = canonical_provider(provider);
     let mut preset = providers().get(provider)?.as_mapping()?.clone();
     for key in CATALOG_KEYS {
         preset.shift_remove(key);
@@ -97,10 +98,38 @@ pub fn preset(provider: &str) -> Option<Value> {
 /// its own when router-acp ships none.
 pub type ProviderOverrides = Mapping;
 
+pub(crate) fn canonical_provider(provider: &str) -> &str {
+    if provider == "antigravity" {
+        "gemini"
+    } else {
+        provider
+    }
+}
+
+/// Alternate spelling of a Gemini agent or seat id. Keep the actual name for
+/// account directories, durable session pins, and exact matches.
+pub(crate) fn gemini_agent_alias(agent: &str) -> Option<String> {
+    let (base, suffix) = agent.split_at(agent.find('@').unwrap_or(agent.len()));
+    let alias = match base {
+        "antigravity" => "gemini",
+        "gemini" => "antigravity",
+        _ => return None,
+    };
+    Some(format!("{alias}{suffix}"))
+}
+
+pub(crate) fn same_agent_name(left: &str, right: &str) -> bool {
+    left == right || gemini_agent_alias(left).as_deref() == Some(right)
+}
+
 /// The providers a configuration knows: router-acp's and its own.
 fn known_providers(overrides: &ProviderOverrides) -> Vec<String> {
     let mut names = provider_names();
-    for name in overrides.keys().filter_map(Value::as_str) {
+    for name in overrides
+        .keys()
+        .filter_map(Value::as_str)
+        .map(canonical_provider)
+    {
         if !names.iter().any(|n| n == name) {
             names.push(name.to_string());
         }
@@ -111,8 +140,14 @@ fn known_providers(overrides: &ProviderOverrides) -> Vec<String> {
 /// The settings an agent of `provider` inherits: router-acp's defaults with
 /// the configuration's `providers.<provider>` merged over them.
 pub fn effective_preset(provider: &str, overrides: &ProviderOverrides) -> Option<Value> {
+    let provider = canonical_provider(provider);
     let builtin = preset(provider);
-    let own = overrides.get(provider).and_then(Value::as_mapping).cloned();
+    let mut own = overrides.get(provider).and_then(Value::as_mapping).cloned();
+    if provider == "gemini"
+        && let Some(legacy) = overrides.get("antigravity").and_then(Value::as_mapping)
+    {
+        merge(own.get_or_insert_with(Mapping::new), legacy);
+    }
     match (builtin, own) {
         (None, None) => None,
         (Some(builtin), None) => Some(builtin),
@@ -150,9 +185,13 @@ pub fn provider_of(agent: &Mapping) -> Option<String> {
 fn provider_of_among(agent: &Mapping, known: &[String]) -> Option<String> {
     let known = known.to_vec();
     if let Some(explicit) = text(agent, "provider") {
-        return known.into_iter().find(|p| p == explicit);
+        return known
+            .into_iter()
+            .find(|p| p == canonical_provider(explicit));
     }
-    let base = text(agent, "name").and_then(|n| n.split('@').next());
+    let base = text(agent, "name")
+        .and_then(|n| n.split('@').next())
+        .map(canonical_provider);
     if let Some(p) = known.iter().find(|p| Some(p.as_str()) == base) {
         return Some(p.clone());
     }
@@ -200,7 +239,7 @@ fn merge(target: &mut Mapping, defaults: &Mapping) {
 fn implied_directory(agent: &Mapping, provider: &str) -> Option<(&'static str, String)> {
     let name = text(agent, "name")?;
     let (base, id) = name.split_once('@')?;
-    if base != provider || id.is_empty() {
+    if canonical_provider(base) != provider || id.is_empty() {
         return None;
     }
     let home = std::env::var("HOME").ok()?;
@@ -787,7 +826,7 @@ mod tests {
             ("/opt/bin/codex-acp", "codex"),
             ("/usr/local/bin/claude-agent-acp", "claude"),
             ("kimi", "kimi"),
-            ("/usr/local/bin/agy", "antigravity"),
+            ("/usr/local/bin/agy", "gemini"),
         ] {
             let entry = yaml(&format!("name: x\ncommand: {{ command: {program} }}\n"));
             assert_eq!(

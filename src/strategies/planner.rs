@@ -7,7 +7,6 @@
 //! [`AutoStrategy`], so the quality/cost tradeoff mechanism is shared with
 //! `router: auto` (no parallel tuning surface).
 
-use crate::candidate::glob_match;
 use crate::config::{AutoRouterConfig, PlannerDifficulty, PlannerPhase, PlannerRouterConfig};
 
 use super::{
@@ -34,8 +33,7 @@ impl PlannerStrategy {
 
 /// Check whether a candidate matches any pattern in `patterns`.
 fn matches_any(view: &CandidateView, patterns: &[String]) -> bool {
-    let key = view.id.to_string();
-    patterns.iter().any(|p| glob_match(p, &key))
+    patterns.iter().any(|p| view.id.matches_glob(p))
 }
 
 impl RouterStrategy for PlannerStrategy {
@@ -112,7 +110,7 @@ impl RouterStrategy for PlannerStrategy {
         // 2. Apply per-model phase boosts.
         for view in &mut pool {
             for boost in &cfg.model_boosts {
-                if glob_match(&boost.pattern, &view.id.to_string()) {
+                if view.id.matches_glob(&boost.pattern) {
                     let additive = match phase {
                         PlannerPhase::Planning => boost.planning,
                         PlannerPhase::Implementation => boost.implementation,
@@ -150,7 +148,7 @@ impl RouterStrategy for PlannerStrategy {
             let boost_note = cfg
                 .model_boosts
                 .iter()
-                .find(|b| glob_match(&b.pattern, &r.candidate.to_string()))
+                .find(|b| r.candidate.matches_glob(&b.pattern))
                 .map(|b| {
                     let val = match phase {
                         PlannerPhase::Planning => b.planning,

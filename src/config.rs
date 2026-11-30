@@ -1548,11 +1548,10 @@ pub struct PlannerRouterConfig {
 impl PlannerRouterConfig {
     /// Whether the planner strategy could ever rank this candidate.
     pub fn in_any_pool(&self, candidate: &CandidateId) -> bool {
-        let key = candidate.to_string();
         self.planning_candidates
             .iter()
             .chain(&self.implementation_candidates)
-            .any(|pattern| crate::candidate::glob_match(pattern, &key))
+            .any(|pattern| candidate.matches_glob(pattern))
     }
 }
 
@@ -2326,7 +2325,7 @@ impl Config {
                     .collect()
             })
             .collect();
-        let pinned: HashSet<String> = self.pinned_versions.keys().cloned().collect();
+        let pinned = &self.pinned_versions;
         for (a, agent) in self.agents.iter_mut().enumerate() {
             for (index, model) in agent.models.iter_mut().enumerate() {
                 let superseded = chosen[a][index].as_ref().is_some_and(|id| *id != model.id);
@@ -2343,9 +2342,13 @@ impl Config {
                             && row.family == model.family
                             && row.version == model.version
                     });
-                if unscored
-                    || (superseded && !pinned.contains(&format!("{}/{}", agent.name, model.id)))
-                {
+                let explicitly_pinned = || {
+                    pinned.contains_key(&format!("{}/{}", agent.name, model.id))
+                        || crate::presets::gemini_agent_alias(&agent.name).is_some_and(|alias| {
+                            pinned.contains_key(&format!("{alias}/{}", model.id))
+                        })
+                };
+                if unscored || (superseded && !explicitly_pinned()) {
                     model.auto_eligible = false;
                 }
             }
@@ -2354,7 +2357,7 @@ impl Config {
 
     /// The provider an agent runs: its name before any `@<seat>`.
     fn agent_provider(agent: &AgentConfig) -> &str {
-        agent.name.split('@').next().unwrap_or(&agent.name)
+        crate::presets::canonical_provider(agent.name.split('@').next().unwrap_or(&agent.name))
     }
 
     /// The model of `family` that `agent` uses for it: the version `pinned_versions` names for
@@ -2371,10 +2374,15 @@ impl Config {
                 .filter(|m| m.family.as_deref() == Some(family))
         };
         let provider = Self::agent_provider(agent);
-        let pinned = [format!("{provider}/{family}"), family.to_string()]
-            .into_iter()
-            .find_map(|key| self.pinned_versions.get(&key))
-            .and_then(|id| members().find(|m| &m.id == id));
+        let pinned = [
+            Some(format!("{provider}/{family}")),
+            crate::presets::gemini_agent_alias(provider).map(|alias| format!("{alias}/{family}")),
+            Some(family.to_string()),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|key| self.pinned_versions.get(&key))
+        .and_then(|id| members().find(|m| &m.id == id));
         pinned.or_else(|| {
             members()
                 .filter_map(|m| Some((parse_model_version(m.version.as_deref()?)?, m)))
@@ -2390,10 +2398,12 @@ impl Config {
     /// (`family_choice`). A bare model id names that model on every agent declaring it.
     pub fn resolve_reference(&self, reference: &str) -> Vec<CandidateId> {
         let reference = reference.trim();
-        if let Some(id) = CandidateId::parse(reference)
-            && self.model_config(&id).is_some()
-        {
-            return vec![id];
+        if let Some(id) = CandidateId::parse(reference) {
+            if let Some(agent) = self.declared_agent(&id.agent)
+                && agent.models.iter().any(|model| model.id == id.model)
+            {
+                return vec![CandidateId::new(&agent.name, id.model)];
+            }
         }
         let (scope, name) = match reference.split_once('/') {
             Some((scope, name)) => (Some(scope), name),
@@ -2402,14 +2412,17 @@ impl Config {
         let mut out = Vec::new();
         for agent in &self.agents {
             if let Some(scope) = scope
-                && scope != agent.name
-                && scope != Self::agent_provider(agent)
+                && !crate::presets::same_agent_name(scope, &agent.name)
+                && crate::presets::canonical_provider(scope) != Self::agent_provider(agent)
             {
                 continue;
             }
             if let Some(model) = self.family_choice(agent, name) {
                 out.push(CandidateId::new(&agent.name, &model.id));
-            } else if scope.is_none() && agent.models.iter().any(|m| m.id == name) {
+            } else if (scope.is_none()
+                || scope.is_some_and(|s| crate::presets::canonical_provider(s) == "gemini"))
+                && agent.models.iter().any(|m| m.id == name)
+            {
                 out.push(CandidateId::new(&agent.name, name));
             }
         }
@@ -2767,11 +2780,13 @@ impl Config {
                     None => (None, key.as_str()),
                 };
                 let pins_a_member = self.agents.iter().any(|agent| {
-                    scope.is_none_or(|s| s == agent.name || s == Self::agent_provider(agent))
-                        && agent
-                            .models
-                            .iter()
-                            .any(|m| m.family.as_deref() == Some(family) && &m.id == version)
+                    scope.is_none_or(|s| {
+                        crate::presets::same_agent_name(s, &agent.name)
+                            || crate::presets::canonical_provider(s) == Self::agent_provider(agent)
+                    }) && agent
+                        .models
+                        .iter()
+                        .any(|m| m.family.as_deref() == Some(family) && &m.id == version)
                 });
                 if pins_a_member {
                     continue;
@@ -3004,12 +3019,20 @@ impl Config {
     }
 
     pub fn model_config(&self, id: &CandidateId) -> Option<&ModelConfig> {
-        self.agents
-            .iter()
-            .find(|a| a.name == id.agent)?
+        self.declared_agent(&id.agent)?
             .models
             .iter()
             .find(|m| m.id == id.model)
+    }
+
+    fn declared_agent(&self, name: &str) -> Option<&AgentConfig> {
+        self.agents
+            .iter()
+            .find(|agent| agent.name == name)
+            .or_else(|| {
+                let alias = crate::presets::gemini_agent_alias(name)?;
+                self.agents.iter().find(|agent| agent.name == alias)
+            })
     }
 
     /// Whether an automatic mechanism may choose this candidate. Undeclared
@@ -3025,7 +3048,11 @@ impl Config {
     /// The `pinned_versions` entry in force for a candidate; `None` when it
     /// runs its current `api_model`.
     pub fn pinned_version(&self, id: &CandidateId) -> Option<&ModelVersion> {
-        self.declared_version(id, self.pinned_versions.get(&id.to_string())?)
+        let pinned = self.pinned_versions.get(&id.to_string()).or_else(|| {
+            let alias = crate::presets::gemini_agent_alias(&id.agent)?;
+            self.pinned_versions.get(&format!("{alias}/{}", id.model))
+        })?;
+        self.declared_version(id, pinned)
     }
 
     /// One of a candidate's declared `versions`, by `api_model`.
@@ -3287,15 +3314,65 @@ agents:
 
     #[test]
     fn interactive_only_resolves_from_provider_defaults_and_overrides() {
-        let cfg = Config::from_yaml("agents:\n- name: antigravity@work\n- name: codex\n").unwrap();
+        let cfg = Config::from_yaml("agents:\n- name: gemini@work\n- name: codex\n").unwrap();
         assert!(cfg.agents[0].interactive_only);
         assert!(!cfg.agents[1].interactive_only);
 
+        for provider in ["gemini", "antigravity"] {
+            let cfg = Config::from_yaml(&format!(
+                "providers:\n  {provider}:\n    interactive_only: false\n"
+            ))
+            .unwrap();
+            let gemini: Vec<_> = cfg
+                .agents
+                .iter()
+                .filter(|agent| crate::accounts::provider(agent) == Some("gemini"))
+                .collect();
+            assert_eq!(gemini.len(), 1);
+            assert_eq!(gemini[0].name, "gemini");
+            assert!(!gemini[0].interactive_only);
+        }
+    }
+
+    #[test]
+    fn gemini_overrides_take_precedence_without_renaming_a_legacy_seat() {
         let cfg = Config::from_yaml(
-            "providers:\n  antigravity:\n    interactive_only: false\nagents:\n- name: antigravity@work\n",
+            r#"
+providers:
+  antigravity:
+    interactive_only: false
+    budget_prompts_5h: 42
+  gemini:
+    interactive_only: true
+agents:
+  - name: antigravity@work
+routers:
+  static:
+    candidate: gemini@work/gemini-4-neon
+"#,
         )
         .unwrap();
-        assert!(!cfg.agents[0].interactive_only);
+        let agent = &cfg.agents[0];
+        assert!(agent.interactive_only);
+        assert_eq!(agent.budget_prompts_5h, 42);
+        assert_eq!(crate::accounts::provider(agent), Some("gemini"));
+        assert_eq!(
+            cfg.routers.static_.candidate.as_deref(),
+            Some("antigravity@work/gemini-4-neon")
+        );
+        assert!(
+            agent
+                .env_var("ANTIGRAVITY_GEMINI_DIR")
+                .unwrap()
+                .ends_with("/accounts/antigravity@work")
+        );
+        assert_eq!(
+            cfg.resolve_reference("gemini/neon"),
+            vec![CandidateId::new("antigravity@work", "gemini-4-neon")]
+        );
+        let status = crate::account_usage::status(&cfg);
+        assert_eq!(status["accounts"][0]["id"], "antigravity@work");
+        assert_eq!(status["accounts"][0]["provider"], "gemini");
     }
 
     #[test]

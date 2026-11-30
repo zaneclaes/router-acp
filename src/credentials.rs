@@ -34,7 +34,7 @@ pub(crate) fn directory(agent: &AgentConfig) -> Option<PathBuf> {
         "claude" => agent.config_dir("CLAUDE_CONFIG_DIR", ".claude"),
         "codex" => agent.config_dir("CODEX_HOME", ".codex"),
         "grok" => agent.config_dir("GROK_HOME", ".grok"),
-        "antigravity" => agent.config_dir("ANTIGRAVITY_GEMINI_DIR", ".gemini"),
+        "gemini" => agent.config_dir("ANTIGRAVITY_GEMINI_DIR", ".gemini"),
         "kimi" => agent
             .env_var("KIMI_SHARE_DIR")
             .or_else(|| agent.env_var("KIMI_CODE_HOME"))
@@ -74,7 +74,7 @@ pub(crate) fn configuration_directory(agent: &AgentConfig, dir: &Path) -> PathBu
         Some("claude") => home.join(".claude"),
         Some("codex") => home.join(".codex"),
         Some("grok") => home.join(".grok"),
-        Some("antigravity") => home.join(".gemini"),
+        Some("gemini") => home.join(".gemini"),
         Some("kimi") => {
             let (legacy, current) = (home.join(".kimi"), home.join(".kimi-code"));
             if !legacy.exists() && current.exists() {
@@ -235,10 +235,7 @@ pub(crate) async fn runtime(
     env: &mut Vec<(String, String)>,
 ) -> Result<Option<RuntimeCredential>, String> {
     let provider = crate::accounts::provider(agent).unwrap_or("unknown");
-    if !matches!(
-        provider,
-        "claude" | "codex" | "grok" | "kimi" | "antigravity"
-    ) {
+    if !matches!(provider, "claude" | "codex" | "grok" | "kimi" | "gemini") {
         return Ok(None);
     }
     let template_args: &[String] = match &agent.model_selection {
@@ -300,7 +297,7 @@ pub(crate) async fn runtime(
     // Missing or unreadable credentials still get a private runtime. Falling
     // back to the adapter's default directory would create a second writer.
     let mut credential = read(agent);
-    let expires = if provider == "antigravity" {
+    let expires = if provider == "gemini" {
         // agy renews its own access token from the refresh token its runtime
         // copy carries (see `refresh`), so an expired one needs no repair here.
         None
@@ -365,7 +362,7 @@ pub(crate) async fn runtime(
                 || (matches!(provider, "codex" | "grok") && name == "config.toml"))
             // Antigravity's login directory is rebuilt privately below. Gemini
             // CLI's former login files are another account's credentials.
-            || (provider == "antigravity"
+            || (provider == "gemini"
                 && matches!(
                     name.to_string_lossy().as_ref(),
                     "antigravity-cli" | "oauth_creds.json" | "google_accounts.json"
@@ -415,7 +412,7 @@ pub(crate) async fn runtime(
         value["auth_mode"] = "chatgptAuthTokens".into();
         value["tokens"]["refresh_token"] = "".into();
     }
-    if provider == "antigravity" {
+    if provider == "gemini" {
         antigravity_runtime(&config, &runtime.root, &value)?;
         for (name, setting) in [
             (
@@ -730,7 +727,7 @@ fn credential_path(agent: &AgentConfig) -> Option<PathBuf> {
     Some(directory(agent)?.join(match provider {
         "claude" => ".credentials.json",
         "kimi" => "credentials/kimi-code.json",
-        "antigravity" => "antigravity-cli/antigravity-oauth-token",
+        "gemini" => "antigravity-cli/antigravity-oauth-token",
         _ => "auth.json",
     }))
 }
@@ -762,7 +759,7 @@ fn read(agent: &AgentConfig) -> Option<Credential> {
             ]
         }
         "kimi" => [value.get("access_token"), value.get("refresh_token")],
-        "antigravity" => [
+        "gemini" => [
             value.pointer("/token/access_token"),
             value.pointer("/token/refresh_token"),
         ],
@@ -892,7 +889,7 @@ pub(crate) fn access_generation(agent: &AgentConfig) -> Option<String> {
             .or_else(|| credential.value.get("OPENAI_API_KEY")),
         "grok" => grok_auth(&credential.value)?.get("key"),
         "kimi" => credential.value.get("access_token"),
-        "antigravity" => credential.value.pointer("/token/access_token"),
+        "gemini" => credential.value.pointer("/token/access_token"),
         _ => None,
     }?
     .as_str()?;
@@ -1119,7 +1116,7 @@ pub(crate) fn login_runtime(
         "codex" => "CODEX_HOME",
         "grok" => "GROK_HOME",
         "kimi" => "KIMI_SHARE_DIR",
-        "antigravity" => "ANTIGRAVITY_GEMINI_DIR",
+        "gemini" => "ANTIGRAVITY_GEMINI_DIR",
         _ => return Err("Unknown login provider".into()),
     };
     let mut login = agent.clone();
@@ -1493,7 +1490,7 @@ async fn refresh(mut value: Value, provider: String) -> Refresh {
     // runtime instead carries the refresh token and agy renews its own copy
     // (see `antigravity_runtime`). So no repair can confirm or reject this
     // login, and the answer is the outcome that never signs an account out.
-    if provider == "antigravity" {
+    if provider == "gemini" {
         return Refresh {
             outcome: RepairOutcome::Unknown,
             value: None,
@@ -2043,7 +2040,7 @@ mod tests {
                 }
             }
         }
-        for provider in ["claude", "codex", "grok", "kimi", "antigravity"] {
+        for provider in ["claude", "codex", "grok", "kimi", "gemini"] {
             let (home, mut agent) = fixture(provider);
             let config = home.path().join(".config/router-acp");
             let account = config.join("accounts").join(format!("{provider}@test"));
@@ -2408,7 +2405,7 @@ mod tests {
             "claude" => "CLAUDE_CONFIG_DIR",
             "codex" => "CODEX_HOME",
             "kimi" => "KIMI_SHARE_DIR",
-            "antigravity" => "ANTIGRAVITY_GEMINI_DIR",
+            "gemini" => "ANTIGRAVITY_GEMINI_DIR",
             _ => "HOME",
         };
         let env_dir = if provider == "grok" {
@@ -2459,7 +2456,7 @@ oauth = { storage = "keyring", key = "oauth/kimi-code" }
                 .unwrap();
                 json!({"access_token":"synthetic-access", "refresh_token":"synthetic-refresh", "expires_at":4070908800u64})
             }
-            "antigravity" => {
+            "gemini" => {
                 std::fs::create_dir(dir.join("antigravity-cli")).unwrap();
                 json!({"token":{"access_token":"synthetic-access","token_type":"Bearer","refresh_token":"synthetic-refresh","expiry":"2099-01-01T00:00:00Z","expires_in":3599},"auth_method":"oauth-personal","id_token_email":"person@example.com"})
             }
@@ -2469,7 +2466,7 @@ oauth = { storage = "keyring", key = "oauth/kimi-code" }
             &dir.join(match provider {
                 "claude" => ".credentials.json",
                 "kimi" => "credentials/kimi-code.json",
-                "antigravity" => "antigravity-cli/antigravity-oauth-token",
+                "gemini" => "antigravity-cli/antigravity-oauth-token",
                 _ => "auth.json",
             }),
             &value,
@@ -2693,7 +2690,7 @@ flag = 7
 
     #[tokio::test]
     async fn provider_session_state_is_private_to_each_runtime() {
-        for provider in ["claude", "codex", "grok", "kimi", "antigravity"] {
+        for provider in ["claude", "codex", "grok", "kimi", "gemini"] {
             let (_root, agent) = fixture(provider);
             let canonical = directory(&agent).unwrap();
             for name in [
@@ -2761,7 +2758,7 @@ flag = 7
 
     #[tokio::test]
     async fn concurrent_errors_share_one_successful_repair_for_every_provider() {
-        for provider in ["claude", "codex", "grok", "kimi", "antigravity"] {
+        for provider in ["claude", "codex", "grok", "kimi", "gemini"] {
             let (_root, agent) = fixture(provider);
             let observed = request_generation(&agent).unwrap();
             let calls = AtomicUsize::new(0);
@@ -3017,7 +3014,7 @@ flag = 7
 
     #[tokio::test]
     async fn missing_credentials_do_not_expose_an_adapter_default_store() {
-        for provider in ["claude", "codex", "grok", "kimi", "antigravity"] {
+        for provider in ["claude", "codex", "grok", "kimi", "gemini"] {
             let (_root, agent) = fixture(provider);
             let canonical = read(&agent).unwrap().path;
             std::fs::remove_file(&canonical).unwrap();
@@ -3030,7 +3027,7 @@ flag = 7
                 "claude" => "CLAUDE_CONFIG_DIR",
                 "codex" => "CODEX_HOME",
                 "kimi" => "KIMI_SHARE_DIR",
-                "antigravity" => "ANTIGRAVITY_GEMINI_DIR",
+                "gemini" => "ANTIGRAVITY_GEMINI_DIR",
                 _ => "HOME",
             };
             let directory = env
@@ -3093,7 +3090,7 @@ flag = 7
 
     #[tokio::test]
     async fn adapters_cannot_overwrite_or_refresh_canonical_credentials() {
-        for provider in ["claude", "codex", "grok", "kimi", "antigravity"] {
+        for provider in ["claude", "codex", "grok", "kimi", "gemini"] {
             let (_root, agent) = fixture(provider);
             let original = read(&agent).unwrap();
             let before = std::fs::read(&original.path).unwrap();
@@ -3137,7 +3134,7 @@ flag = 7
                 assert!(!text.contains("synthetic-refresh"));
                 assert!(!view.root.join("credentials").exists());
                 write_private_bytes(&private, b"").unwrap();
-            } else if provider == "antigravity" {
+            } else if provider == "gemini" {
                 // agy renews its own copy, so the copy keeps the refresh token;
                 // its writes never reach the account's file.
                 let private = view.root.join("antigravity-cli/antigravity-oauth-token");
@@ -3284,7 +3281,7 @@ flag = 7
     #[tokio::test]
     async fn antigravity_runtime_is_a_private_gemini_dir_with_its_own_token_copy() {
         use std::os::unix::fs::PermissionsExt;
-        let (_root, agent) = fixture("antigravity");
+        let (_root, agent) = fixture("gemini");
         let canonical = directory(&agent).unwrap();
         std::fs::write(canonical.join("antigravity-cli/settings.json"), "{}").unwrap();
         std::fs::create_dir(canonical.join("antigravity-cli/conversations")).unwrap();
@@ -3332,7 +3329,7 @@ flag = 7
     #[tokio::test]
     async fn antigravity_runtime_starts_from_an_account_it_cannot_write() {
         use std::os::unix::fs::PermissionsExt;
-        let (_root, agent) = fixture("antigravity");
+        let (_root, agent) = fixture("gemini");
         let shared = directory(&agent).unwrap().join("antigravity-cli");
         std::fs::write(shared.join("settings.json"), "{}").unwrap();
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -3344,30 +3341,34 @@ flag = 7
         for name in ["conversations", "brain"] {
             let meta = std::fs::symlink_metadata(private.join(name)).unwrap();
             assert!(meta.is_dir() && !meta.is_symlink(), "{name} is private");
-            assert!(!shared.join(name).exists(), "{name} was not created in the account");
+            assert!(
+                !shared.join(name).exists(),
+                "{name} was not created in the account"
+            );
         }
         assert!(
             std::fs::symlink_metadata(private.join("settings.json"))
                 .unwrap()
                 .is_symlink()
         );
-        let copy: Value =
-            serde_json::from_slice(&std::fs::read(private.join("antigravity-oauth-token")).unwrap())
-                .unwrap();
+        let copy: Value = serde_json::from_slice(
+            &std::fs::read(private.join("antigravity-oauth-token")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(copy, read(&agent).unwrap().value);
     }
 
     #[tokio::test]
     async fn antigravity_is_never_refreshed_by_the_router() {
-        let (_root, agent) = fixture("antigravity");
-        let result = refresh(read(&agent).unwrap().value, "antigravity".into()).await;
+        let (_root, agent) = fixture("gemini");
+        let result = refresh(read(&agent).unwrap().value, "gemini".into()).await;
         assert_eq!(result.outcome, RepairOutcome::Unknown);
         assert!(result.value.is_none());
     }
 
     #[test]
     fn antigravity_login_publishes_the_agy_token_file() {
-        let (_root, agent) = fixture("antigravity");
+        let (_root, agent) = fixture("gemini");
         let (login, login_runtime) = login_runtime(&agent).unwrap();
         assert_eq!(
             directory(&login).unwrap(),
