@@ -10,7 +10,8 @@ use agent_client_protocol::schema::v1::{
 use agent_client_protocol::{Client as ClientPeer, ConnectionTo, Responder};
 
 use crate::session::{
-    RouterSession, Shared, close_downstream_session, meta_marks_coordinator, sid_str,
+    RouterSession, Shared, close_downstream_session, meta_marks_coordinator, meta_marks_worker,
+    sid_str,
 };
 use crate::state::PersistedSession;
 
@@ -43,6 +44,7 @@ fn restore(
     session.cwd = cwd.clone();
     session.coordinator |= meta_marks_coordinator(meta);
     session.host_coordinator |= meta_marks_coordinator(meta);
+    session.external_worker |= meta_marks_worker(meta);
     // A fresh automatic parent ranks current candidates. A historical model
     // choice is not an explicit selection, including pre-role checkpoints.
     if session.coordinator && !session.pin_user_pick {
@@ -60,6 +62,7 @@ fn restore(
             live.cwd = cwd;
             live.mcp_servers = mcp_servers;
             live.coordinator |= session.coordinator;
+            live.external_worker |= session.external_worker;
         } else {
             sessions.insert(sid.to_string(), session);
         }

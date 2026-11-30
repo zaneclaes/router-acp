@@ -124,6 +124,9 @@ pub(crate) fn wake_background(
     prompt: &[ContentBlock],
     wake: Option<(&str, bool)>,
 ) -> bool {
+    if shared.interactive_pin(sid).is_some() {
+        return false;
+    }
     shared
         .background_interrupts
         .lock()
@@ -145,6 +148,9 @@ async fn steer_with_background_policy(
     prompt: &[ContentBlock],
     preserve_backgrounds: bool,
 ) -> bool {
+    if shared.interactive_pin(sid).is_some() {
+        return false;
+    }
     // A managed wait has no active downstream prompt to steer. Use the same
     // interrupt channel as native client input so urgent planner wakes and
     // queued corrections can resume it instead of waiting for the watcher.

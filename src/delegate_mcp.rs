@@ -616,7 +616,7 @@ pub fn delegation_available(shared: &Arc<Shared>, candidate: &CandidateId) -> bo
     // candidate cannot serve a subtask and must not be what advertises the tool.
     let delegatable: Vec<_> = routeable
         .iter()
-        .filter(|c| c.auto_eligible && c.id != *candidate)
+        .filter(|c| c.auto_eligible && c.id != *candidate && !shared.interactive_only(&c.id))
         .collect();
     if delegatable.is_empty() {
         return false;
@@ -1088,6 +1088,9 @@ async fn run_background_start(
     }
     if shared.with_session(router_sid, |_| ()).is_none() {
         return Err("parent session no longer exists".to_string());
+    }
+    if args.wake_on_exit && shared.interactive_pin(router_sid).is_some() {
+        return Err("interactive_only excludes this provider from automatic background resumes; use wake_on_exit: false".to_string());
     }
     let upstream = shared
         .upstream()
@@ -1767,6 +1770,21 @@ async fn run_delegate_task_inner(
         .as_deref()
         .and_then(CandidateId::parse)
         .map(|id| shared.seat_for(&id));
+    if let Some(id) = hinted.as_ref().filter(|id| shared.interactive_only(id)) {
+        return Err(format!(
+            "{id}: interactive_only excludes this provider from delegated work"
+        ));
+    }
+    let eligible = || {
+        shared.eligible_views_filtered(
+            &RequiredCaps::default(),
+            profile.class,
+            None,
+            false,
+            &[],
+            |view| !shared.interactive_only(&view.id),
+        )
+    };
     let hinted_effort = parse_effort_hint(args.hints.effort.as_deref())?;
     // A model-generated hint is an automatic recommendation, never a human
     // override. Resolve each bounded assignment from its own scope.
@@ -1777,16 +1795,10 @@ async fn run_delegate_task_inner(
     let mut pool = match (&args.hints.candidate, &hinted) {
         // `exact`: the named model or an error — never a substitute, whatever
         // its tier or agent relative to the parent.
-        (Some(raw), _) if exact => exact_hint_pool(
-            shared.eligible_views(&RequiredCaps::default(), profile.class),
-            raw,
-            hinted.as_ref(),
-        )?,
-        _ if args.planner_identity.is_some() => {
-            shared.eligible_views(&RequiredCaps::default(), profile.class)
-        }
+        (Some(raw), _) if exact => exact_hint_pool(eligible(), raw, hinted.as_ref())?,
+        _ if args.planner_identity.is_some() => eligible(),
         _ => {
-            let eligible = shared.eligible_views(&RequiredCaps::default(), profile.class);
+            let eligible = eligible();
             let planner_pools =
                 (strategy == StrategyKind::Planner).then_some(&shared.cfg.routers.planner);
             let scoped =
@@ -1839,9 +1851,9 @@ async fn run_delegate_task_inner(
             && (args.planner_identity.is_some() || !args.resume.history.is_empty());
         let reason = waits
             .then(|| {
-                crate::pause::unroutable_reason(shared, |id| match &hinted {
-                    Some(hinted) if exact => id == hinted,
-                    _ => true,
+                crate::pause::unroutable_reason(shared, |id| {
+                    !shared.interactive_only(id)
+                        && (!exact || hinted.as_ref().is_none_or(|hint| id == hint))
                 })
                 .or_else(|| {
                     (!args.resume.failed_candidates.is_empty())
@@ -3674,6 +3686,11 @@ async fn run_delegate_followup_inner(
             d.resume_args.clone(),
         )
     };
+    if shared.interactive_only(&candidate) {
+        return Err(format!(
+            "{candidate}: interactive_only excludes this provider from delegated work"
+        ));
+    }
     let _agent_slot = match shared.agent_delegate_slots.get(&candidate.agent) {
         Some(slots) => Some(
             slots
