@@ -218,9 +218,13 @@ fn mcp_startup_timeout_ms(session_new_deadline_ms: u64) -> u64 {
 /// spend two deadlines and miss the router's. All of a session's servers connect in one batch.
 const MCP_CONNECTION_BATCH_SIZE: &str = "16";
 
-fn mcp_startup_timeout_env(env: &mut Vec<(String, String)>, session_new_deadline_ms: u64) {
+fn mcp_startup_timeout_env(
+    env: &mut Vec<(String, String)>,
+    session_new_deadline_ms: u64,
+    inherited: impl Fn(&str) -> bool,
+) {
     let unset = |env: &Vec<(String, String)>, name: &str| {
-        !env.iter().any(|(set, _)| set == name) && std::env::var_os(name).is_none()
+        !env.iter().any(|(set, _)| set == name) && !inherited(name)
     };
     if unset(env, "MCP_SERVER_CONNECTION_BATCH_SIZE") {
         env.push((
@@ -269,7 +273,9 @@ pub async fn start_downstream(shared: &Arc<Shared>, key: &ProcessKey) -> Result<
                 codex_hook_trust_env(&mut acp_agent.env);
             }
             if crate::accounts::provider(agent) == Some("claude") {
-                mcp_startup_timeout_env(&mut acp_agent.env, shared.cfg.probe_timeout_ms);
+                mcp_startup_timeout_env(&mut acp_agent.env, shared.cfg.probe_timeout_ms, |name| {
+                    std::env::var_os(name).is_some()
+                });
             }
             let runtime = crate::credentials::runtime(agent, &mut acp_agent.env)
                 .await
@@ -849,23 +855,36 @@ mod tests {
 
     #[test]
     fn claude_adapters_get_a_long_mcp_startup_timeout_unless_one_is_set() {
-        if std::env::var_os("MCP_TIMEOUT").is_some()
-            || std::env::var_os("MCP_SERVER_CONNECTION_BATCH_SIZE").is_some()
-        {
-            return; // the host's own value wins and is inherited as-is
+        // Own the inherited environment: configured hosts must run every assertion too.
+        for (inherited, expected) in [
+            (
+                vec![],
+                vec![
+                    ("MCP_SERVER_CONNECTION_BATCH_SIZE", "16"),
+                    ("MCP_TIMEOUT", "90000"),
+                ],
+            ),
+            (
+                vec!["MCP_TIMEOUT"],
+                vec![("MCP_SERVER_CONNECTION_BATCH_SIZE", "16")],
+            ),
+            (
+                vec!["MCP_SERVER_CONNECTION_BATCH_SIZE"],
+                vec![("MCP_TIMEOUT", "90000")],
+            ),
+            (
+                vec!["MCP_TIMEOUT", "MCP_SERVER_CONNECTION_BATCH_SIZE"],
+                vec![],
+            ),
+        ] {
+            let mut env = Vec::new();
+            mcp_startup_timeout_env(&mut env, 120_000, |name| inherited.contains(&name));
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect();
+            assert_eq!(env, expected, "inherited: {inherited:?}");
         }
-        let mut env = Vec::new();
-        mcp_startup_timeout_env(&mut env, 120_000);
-        assert_eq!(
-            env,
-            vec![
-                (
-                    "MCP_SERVER_CONNECTION_BATCH_SIZE".to_string(),
-                    MCP_CONNECTION_BATCH_SIZE.to_string()
-                ),
-                ("MCP_TIMEOUT".to_string(), "90000".to_string())
-            ]
-        );
         // Always 30 s under the session/new deadline, never under Claude's own 30 s floor.
         assert!(mcp_startup_timeout_ms(120_000) < 120_000);
         assert_eq!(mcp_startup_timeout_ms(60_000), 30_000);
@@ -877,7 +896,7 @@ mod tests {
                 "2".to_string(),
             ),
         ];
-        mcp_startup_timeout_env(&mut explicit, 120_000);
+        mcp_startup_timeout_env(&mut explicit, 120_000, |_| false);
         assert_eq!(
             explicit,
             vec![
@@ -888,6 +907,10 @@ mod tests {
                 )
             ]
         );
+        // Account values also remain the child overrides when the host has both keys.
+        let expected = explicit.clone();
+        mcp_startup_timeout_env(&mut explicit, 120_000, |_| true);
+        assert_eq!(explicit, expected);
     }
     use agent_client_protocol::schema::v1::{SessionConfigSelectGroup, SessionConfigSelectOption};
 
