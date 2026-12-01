@@ -41,6 +41,12 @@ command:
 model_selection:
   type: config-option
 budget_prompts_5h: 400
+# agy checkpoints before filling its advertised window. In the 2026-11-30 Neon
+# run, 30 native checkpoints dropped reported usage from 517800–577743 to
+# 25476–27731 tokens, with size 1048576. Budget below the lowest observed
+# checkpoint (49.38%) so planner handoffs precede it. This does not change the
+# model window or ACP usage; override if the adapter's compaction policy changes.
+compaction_percent: 49
 # No auth_probe: `agy models` cannot take `--gemini-dir`, so it would read the
 # wrong account. A signed-out account fails `session/new` with "Authentication
 # required", which the router already classifies as an auth failure.

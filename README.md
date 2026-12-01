@@ -758,8 +758,15 @@ routers:
         observation_revisions: []  # optional repository-host observation keys
 ```
 
-Occupancy is the adapter's current ACP `usage_update.used / size`, never lifetime
-tokens or transcript bytes. A successfully committed configured transition at
+Handoff occupancy is the adapter's current ACP `usage_update.used` divided by
+its compaction budget (`size × agents[].compaction_percent / 100`), never lifetime
+tokens or transcript bytes. An unset compaction percentage means 100. The Codex
+preset uses 92%; Gemini/Antigravity uses a conservative 49%, based on native
+checkpoints observed around 518–578k of its advertised 1,048,576-token window.
+The ACP context meter still reports the full window: a low reading can follow
+provider compaction even when no router handoff occurred. Override the agent's
+budget if its native compaction policy changes.
+A successfully committed configured transition at
 75% requests refresh; 95% requests it without any opportunity. Requests remain
 pending across provider compaction and wait for an idle parent with no active
 tool or approval. A new observation revision counts only after an initial

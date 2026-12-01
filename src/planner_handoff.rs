@@ -1112,22 +1112,31 @@ mod tests {
     fn handoff_percentages_measure_the_adapter_compaction_budget() {
         assert_eq!(compaction_budget(1000, None), 1000);
         assert_eq!(compaction_budget(1000, Some(0)), 10);
-        let budget = compaction_budget(258_400, Some(92));
-        assert_eq!(budget, 237_728);
-        let mut h = Runtime {
-            policy: Some(Policy {
-                enabled: true,
+        // Readings below observed native checkpoints. Load the shipped presets: hardcoding a
+        // percentage here would miss an adapter whose budget was never configured.
+        for (agent, size, used) in [
+            ("codex@one", 258_400, 230_000),
+            ("gemini@one", 1_048_576, 500_000),
+            ("antigravity@one", 1_048_576, 500_000),
+        ] {
+            let cfg =
+                crate::config::Config::from_yaml(&format!("agents:\n- name: {agent}\n")).unwrap();
+            let budget = compaction_budget(size, cfg.agents[0].compaction_percent);
+            let mut h = Runtime {
+                policy: Some(Policy::default()),
                 ..Default::default()
-            }),
-            ..Default::default()
-        };
-        h.usage(230_000, 258_400);
-        assert!(
-            !h.backstop_due(),
-            "89% of the raw size: the old measure never fired before compaction"
-        );
-        h.usage(230_000, budget);
-        assert!(h.backstop_due(), "97% of the compaction budget");
+            };
+            h.usage(used, size);
+            assert!(
+                !h.backstop_due(),
+                "raw window masked compaction for {agent}"
+            );
+            h.usage(used, budget);
+            assert!(
+                h.backstop_due(),
+                "handoff must precede compaction for {agent}"
+            );
+        }
     }
     #[test]
     fn policy_rejects_bad_thresholds_and_unknown_points() {
