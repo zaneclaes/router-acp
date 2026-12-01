@@ -1116,6 +1116,7 @@ mod tests {
         // percentage here would miss an adapter whose budget was never configured.
         for (agent, size, used) in [
             ("codex@one", 258_400, 230_000),
+            ("claude@one", 1_000_000, 380_000),
             ("gemini@one", 1_048_576, 500_000),
             ("antigravity@one", 1_048_576, 500_000),
         ] {

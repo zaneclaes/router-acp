@@ -33,6 +33,11 @@ command:
 model_selection:
   type: config-option
 budget_prompts_5h: 400
+# Claude Code now auto-compacts at 400k across models (operator, 2026-12-01).
+# Budget against that point in the advertised 1M window, as for Antigravity:
+# the default planner backstop is 95% of this budget, or 380k tokens.
+# This leaves the model window and ACP usage unchanged; override if policy changes.
+compaction_percent: 40
 usage_source:
   type: anthropic-oauth
 llm_proxy:

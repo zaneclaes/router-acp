@@ -760,9 +760,12 @@ routers:
 
 Handoff occupancy is the adapter's current ACP `usage_update.used` divided by
 its compaction budget (`size × agents[].compaction_percent / 100`), never lifetime
-tokens or transcript bytes. An unset compaction percentage means 100. The Codex
-preset uses 92%; Gemini/Antigravity uses a conservative 49%, based on native
-checkpoints observed around 518–578k of its advertised 1,048,576-token window.
+tokens or transcript bytes. An unset compaction percentage means 100. The Claude
+preset uses 40% for its 400k auto-compaction point in the advertised 1M window:
+the default thresholds prewarm at 260k, request an opportunity handoff at 300k,
+and request the backstop at 380k. Codex uses 92%; Gemini/Antigravity uses a
+conservative 49%, based on native checkpoints observed around 518–578k of its
+advertised 1,048,576-token window.
 The ACP context meter still reports the full window: a low reading can follow
 provider compaction even when no router handoff occurred. Override the agent's
 budget if its native compaction policy changes.
