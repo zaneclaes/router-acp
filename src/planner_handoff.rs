@@ -116,6 +116,7 @@ pub struct Runtime {
     pub(crate) cutting_over: bool,
     /// The backstop is cancelling the parent's running turn so the cutover can start.
     interrupting: bool,
+    pub(crate) preemption: Option<crate::planner_preempt::Preemption>,
     retry_at: Option<Instant>,
     dirty: bool,
     saving: bool,
@@ -513,7 +514,12 @@ pub(crate) fn tick(shared: &Arc<Shared>, sid: &str, run: &PlannerRun) -> bool {
                 session = sid,
                 "context backstop reached mid-turn: interrupting the parent for its handoff"
             );
-            let ended = crate::planner_preempt::preempt(&shared, &sid).await;
+            let ended = crate::planner_preempt::preempt(
+                &shared,
+                &sid,
+                crate::planner_preempt::Reason::ContextHandoff,
+            )
+            .await;
             shared.with_session(&sid, |s| s.parent_handoff.interrupting = false);
             if !ended {
                 error(
@@ -897,6 +903,12 @@ async fn cutover(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
             paths.join(", ")
         }
     );
+    if let Some(receipt) = shared
+        .with_session(sid, |s| s.parent_handoff.preemption.clone())
+        .flatten()
+    {
+        seed.push_str(&format!("\n\n[Router cancellation receipt] {}\nThe router requested cancellation for the context handoff. Killed hooks or empty tool failures around that request may be interruption artifacts, not operator refusals. The receipt names calls observed active when cancellation was requested; it does not establish their effects or enumerate calls the adapter had not reported yet. Inspect their actual results and current planner custody before retrying; do not repeat completed actions or relaunch existing workers.", serde_json::to_string(&receipt).expect("scalar preemption receipt")));
+    }
     if let Some(note) = planner_workflow::continuation_brief(&latest) {
         seed.push_str("\n\n");
         seed.push_str(&note);
@@ -1036,6 +1048,7 @@ async fn cutover(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
             cutover_ms: started.elapsed().as_millis(),
         });
         s.parent_handoff.used = 0;
+        s.parent_handoff.preemption = None;
         s.parent_handoff.size = 0;
         s.parent_handoff.due = None;
         s.parent_handoff.retry_at = None;

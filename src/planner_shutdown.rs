@@ -475,7 +475,7 @@ async fn prompt_parent_once(
         );
         if !tokio::time::timeout(
             PARENT_TURN_LIMIT,
-            crate::planner_preempt::preempt(shared, sid),
+            crate::planner_preempt::preempt(shared, sid, crate::planner_preempt::Reason::Shutdown),
         )
         .await
         .unwrap_or(false)

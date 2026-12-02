@@ -11564,7 +11564,7 @@ fn on_prompt(
                 );
                 return responder.respond(PromptResponse::new(StopReason::EndTurn));
             }
-            if crate::planner_preempt::preempt(&shared, &router_sid).await {
+            if crate::planner_preempt::preempt(&shared, &router_sid, crate::planner_preempt::Reason::QueuedInput).await {
                 // After the operator's words: a leading command must stay the
                 // first block.
                 if let Some(note) = note {
@@ -13255,7 +13255,7 @@ fn relay_catch_all(shared: Arc<Shared>, message: Dispatch) -> Result<Handled<Dis
                                 &router_sid,
                             )
                         {
-                            crate::planner_preempt::preempt(&task_shared, &router_sid).await;
+                            crate::planner_preempt::preempt(&task_shared, &router_sid, crate::planner_preempt::Reason::QueuedInput).await;
                         }
                         Ok(())
                     })?;

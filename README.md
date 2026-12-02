@@ -786,6 +786,12 @@ and the last receipt's before/first-after context usage, bootstrap character cou
 and cutover duration. These are observations, not claims about billable tokens or
 provider cache hits. The handoff packet does not contain the old transcript or a
 full historical work census; the ordinary current-role briefing is retained.
+Backstop cancellations retain a `planner_turn_preemption` log receipt with the cause,
+downstream session, active tool call IDs, and whether cancellation was sent. Queued-input
+and shutdown cancellations use the same receipt with their own causes. These receipts
+contain no tool arguments or results and do not prove whether an interrupted action took
+effect. The handoff briefing carries its cancellation receipt and requires reconciliation
+of actual results and current custody before retrying failed calls.
 
 Native `/compact` remains available through supporting adapters. This automatic
 mechanism uses a deterministic replacement because native compaction summarizes
