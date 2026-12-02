@@ -941,6 +941,11 @@ Some hosts run their own multi-agent workflow on top of the router: a parent on 
   restrictions or release gates. Agent-origin, missing, withdrawn and unadmitted command
   receipts cannot supply this context.
 
+  Implementation workers receive the repository entrypoint contract recorded for that
+  execution input. Receipt IDs are opaque: their alphabetical order never selects the
+  contract. An execution input without a recorded entrypoint uses its role instructions
+  without inheriting a historical invocation's contract.
+
   `send-input --session <id> --list` lists unresolved metadata. To withdraw an obsolete message, use `send-input --session <id> --cwd <checkout> --id <input-id> --delete --reason <reason>`; replace `--id … --delete` with `--drain` for all unresolved agent-origin inputs. Both preview by default; add `--apply` to write. Human-origin input requires `--include-human` explicitly, regardless of words in its text. Withdrawal retains the original input and a reason, closes its wake and queue entry, and is reported separately from acknowledgment. A live delivery must finish before withdrawal; this command never cancels a turn. Re-sending the same input id cannot reopen it.
 
 Delegates still end when their router exits: the router kills every adapter when its client disconnects or is interrupted, so a worker cannot outlive the goose session that started it. Committed work survives; a host recovers the rest through its stop events, the router-pid liveness check, `delegate_result` and `router-acp prompt`.
