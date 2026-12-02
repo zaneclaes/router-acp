@@ -116,6 +116,7 @@ pub struct Runtime {
     pub(crate) cutting_over: bool,
     /// The backstop is cancelling the parent's running turn so the cutover can start.
     interrupting: bool,
+    pub(crate) preemption: Option<crate::planner_preempt::Preemption>,
     retry_at: Option<Instant>,
     dirty: bool,
     saving: bool,
@@ -513,7 +514,12 @@ pub(crate) fn tick(shared: &Arc<Shared>, sid: &str, run: &PlannerRun) -> bool {
                 session = sid,
                 "context backstop reached mid-turn: interrupting the parent for its handoff"
             );
-            let ended = crate::planner_preempt::preempt(&shared, &sid).await;
+            let ended = crate::planner_preempt::preempt(
+                &shared,
+                &sid,
+                crate::planner_preempt::Reason::ContextHandoff,
+            )
+            .await;
             shared.with_session(&sid, |s| s.parent_handoff.interrupting = false);
             if !ended {
                 error(
@@ -897,6 +903,12 @@ async fn cutover(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
             paths.join(", ")
         }
     );
+    if let Some(receipt) = shared
+        .with_session(sid, |s| s.parent_handoff.preemption.clone())
+        .flatten()
+    {
+        seed.push_str(&format!("\n\n[Router cancellation receipt] {}\nThe router requested cancellation for the context handoff. Killed hooks or empty tool failures around that request may be interruption artifacts, not operator refusals. The receipt names calls observed active when cancellation was requested; it does not establish their effects or enumerate calls the adapter had not reported yet. Inspect their actual results and current planner custody before retrying; do not repeat completed actions or relaunch existing workers.", serde_json::to_string(&receipt).expect("scalar preemption receipt")));
+    }
     if let Some(note) = planner_workflow::continuation_brief(&latest) {
         seed.push_str("\n\n");
         seed.push_str(&note);
@@ -1036,6 +1048,7 @@ async fn cutover(shared: &Arc<Shared>, sid: &str) -> Result<(), String> {
             cutover_ms: started.elapsed().as_millis(),
         });
         s.parent_handoff.used = 0;
+        s.parent_handoff.preemption = None;
         s.parent_handoff.size = 0;
         s.parent_handoff.due = None;
         s.parent_handoff.retry_at = None;
@@ -1112,22 +1125,32 @@ mod tests {
     fn handoff_percentages_measure_the_adapter_compaction_budget() {
         assert_eq!(compaction_budget(1000, None), 1000);
         assert_eq!(compaction_budget(1000, Some(0)), 10);
-        let budget = compaction_budget(258_400, Some(92));
-        assert_eq!(budget, 237_728);
-        let mut h = Runtime {
-            policy: Some(Policy {
-                enabled: true,
+        // Readings below observed native checkpoints. Load the shipped presets: hardcoding a
+        // percentage here would miss an adapter whose budget was never configured.
+        for (agent, size, used) in [
+            ("codex@one", 258_400, 230_000),
+            ("claude@one", 1_000_000, 380_000),
+            ("gemini@one", 1_048_576, 500_000),
+            ("antigravity@one", 1_048_576, 500_000),
+        ] {
+            let cfg =
+                crate::config::Config::from_yaml(&format!("agents:\n- name: {agent}\n")).unwrap();
+            let budget = compaction_budget(size, cfg.agents[0].compaction_percent);
+            let mut h = Runtime {
+                policy: Some(Policy::default()),
                 ..Default::default()
-            }),
-            ..Default::default()
-        };
-        h.usage(230_000, 258_400);
-        assert!(
-            !h.backstop_due(),
-            "89% of the raw size: the old measure never fired before compaction"
-        );
-        h.usage(230_000, budget);
-        assert!(h.backstop_due(), "97% of the compaction budget");
+            };
+            h.usage(used, size);
+            assert!(
+                !h.backstop_due(),
+                "raw window masked compaction for {agent}"
+            );
+            h.usage(used, budget);
+            assert!(
+                h.backstop_due(),
+                "handoff must precede compaction for {agent}"
+            );
+        }
     }
     #[test]
     fn policy_rejects_bad_thresholds_and_unknown_points() {

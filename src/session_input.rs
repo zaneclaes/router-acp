@@ -456,7 +456,12 @@ pub(crate) fn tick(shared: &Arc<Shared>, sid: &str) {
                 // (as the operator's Ctrl+C would) so the next tick delivers
                 // it as its own turn; tool calls in flight are cancelled.
                 if input.interrupt {
-                    let ended = crate::planner_preempt::preempt(&shared, &sid).await;
+                    let ended = crate::planner_preempt::preempt(
+                        &shared,
+                        &sid,
+                        crate::planner_preempt::Reason::QueuedInput,
+                    )
+                    .await;
                     shared.state.lock().unwrap().log(
                         &sid,
                         &crate::state::LogEntry {

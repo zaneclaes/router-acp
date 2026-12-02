@@ -117,6 +117,7 @@ use agent_client_protocol::{
 struct SessionState {
     model: String,
     cancelled: bool,
+    pending_edit: bool,
     mcp_servers: Vec<McpServer>,
 }
 
@@ -653,6 +654,9 @@ async fn run_prompt(
                 SessionUpdate::ToolCall(tc),
             ));
             if spec == "pending-edit" || spec == "finish-edit" {
+                if let Some(session) = mock.state.lock().unwrap().sessions.get_mut(&session_id) {
+                    session.pending_edit = spec == "pending-edit";
+                }
                 mock.log(json!({"event": if spec == "pending-edit" { "pending_edit" } else { "completed_edit" }}));
             }
             reply.push(format!("tool:{spec}"));
@@ -1377,6 +1381,7 @@ async fn main() {
                                 SessionState {
                                     model: mock.models[0].clone(),
                                     cancelled: false,
+                                    pending_edit: false,
                                     mcp_servers: req.mcp_servers.clone(),
                                 },
                             );
@@ -1666,13 +1671,22 @@ async fn main() {
             on_receive_request!(),
         )
         .on_receive_notification(
-            move |notif: CancelNotification, _cx| {
+            move |notif: CancelNotification, cx: ConnectionTo<ClientRole>| {
                 let mock = m_cancel.clone();
                 async move {
                     let sid = notif.session_id.0.to_string();
                     mock.log(json!({"event": "cancel", "sessionId": sid}));
                     if let Some(s) = mock.state.lock().unwrap().sessions.get_mut(&sid) {
                         s.cancelled = true;
+                        if std::mem::take(&mut s.pending_edit) {
+                            // Real adapters end cancelled tools with a failed status,
+                            // sometimes without any result diagnostics (Gemini 2026-12-02).
+                            let _ = cx.send_notification(SessionNotification::new(
+                                sid.clone(),
+                                SessionUpdate::ToolCall(ToolCall::new("guarded-edit", "Edit")
+                                    .kind(ToolKind::Edit).status(ToolCallStatus::Failed)),
+                            ));
+                        }
                     }
                     Ok(())
                 }

@@ -6820,9 +6820,14 @@ async fn wait_for_managed_backgrounds(
     record("parked", None, None);
     // A cancel that landed after the downstream turn ended but before the
     // interrupt was registered still stops the wait.
-    let cancelled_early = shared
-        .with_session(router_sid, |s| s.cancelled)
-        .unwrap_or(false);
+    let cancelled = || {
+        cancellation
+            .as_ref()
+            .is_some_and(RequestCancellation::is_cancelled)
+            || shared
+                .with_session(router_sid, |s| s.cancelled)
+                .unwrap_or(false)
+    };
     let waited = async {
         use futures::StreamExt;
         let mut pending = futures::stream::FuturesUnordered::new();
@@ -6870,7 +6875,7 @@ async fn wait_for_managed_backgrounds(
         }
         pending.next().await.expect("nonempty managed terminals")
     };
-    let outcome = if cancelled_early {
+    let outcome = if cancelled() {
         Ok(BackgroundWait::Cancelled)
     } else {
         tokio::select! {
@@ -6887,6 +6892,15 @@ async fn wait_for_managed_backgrounds(
                 }
             } => Ok(BackgroundWait::Cancelled),
         }
+    };
+    // An RPC can become ready beside cancellation (including cancellation
+    // forwarded to terminal/wait_for_exit). Resolve that race while this wait
+    // still owns the terminals, before an error can requeue them. The caller
+    // must never turn that error into Cancelled without performing cleanup.
+    let outcome = if cancelled() {
+        Ok(BackgroundWait::Cancelled)
+    } else {
+        outcome
     };
     shared
         .background_interrupts
@@ -7877,13 +7891,6 @@ async fn run_primary_turn_inner(
                         return Ok(PromptResponse::new(StopReason::Cancelled));
                     }
                     Ok(None) => {}
-                    Err(_err)
-                        if cancellation
-                            .as_ref()
-                            .is_some_and(RequestCancellation::is_cancelled) =>
-                    {
-                        return Ok(PromptResponse::new(StopReason::Cancelled));
-                    }
                     Err(err) => return Err(err),
                 }
                 // The turn just changed real usage — nudge the shared usage
@@ -11564,7 +11571,7 @@ fn on_prompt(
                 );
                 return responder.respond(PromptResponse::new(StopReason::EndTurn));
             }
-            if crate::planner_preempt::preempt(&shared, &router_sid).await {
+            if crate::planner_preempt::preempt(&shared, &router_sid, crate::planner_preempt::Reason::QueuedInput).await {
                 // After the operator's words: a leading command must stay the
                 // first block.
                 if let Some(note) = note {
@@ -13255,7 +13262,7 @@ fn relay_catch_all(shared: Arc<Shared>, message: Dispatch) -> Result<Handled<Dis
                                 &router_sid,
                             )
                         {
-                            crate::planner_preempt::preempt(&task_shared, &router_sid).await;
+                            crate::planner_preempt::preempt(&task_shared, &router_sid, crate::planner_preempt::Reason::QueuedInput).await;
                         }
                         Ok(())
                     })?;

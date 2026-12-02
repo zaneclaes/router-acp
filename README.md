@@ -758,8 +758,18 @@ routers:
         observation_revisions: []  # optional repository-host observation keys
 ```
 
-Occupancy is the adapter's current ACP `usage_update.used / size`, never lifetime
-tokens or transcript bytes. A successfully committed configured transition at
+Handoff occupancy is the adapter's current ACP `usage_update.used` divided by
+its compaction budget (`size × agents[].compaction_percent / 100`), never lifetime
+tokens or transcript bytes. An unset compaction percentage means 100. The Claude
+preset uses 40% for its 400k auto-compaction point in the advertised 1M window:
+the default thresholds prewarm at 260k, request an opportunity handoff at 300k,
+and request the backstop at 380k. Codex uses 92%; Gemini/Antigravity uses a
+conservative 49%, based on native checkpoints observed around 518–578k of its
+advertised 1,048,576-token window.
+The ACP context meter still reports the full window: a low reading can follow
+provider compaction even when no router handoff occurred. Override the agent's
+budget if its native compaction policy changes.
+A successfully committed configured transition at
 75% requests refresh; 95% requests it without any opportunity. Requests remain
 pending across provider compaction and wait for an idle parent with no active
 tool or approval. A new observation revision counts only after an initial
@@ -776,6 +786,12 @@ and the last receipt's before/first-after context usage, bootstrap character cou
 and cutover duration. These are observations, not claims about billable tokens or
 provider cache hits. The handoff packet does not contain the old transcript or a
 full historical work census; the ordinary current-role briefing is retained.
+Backstop cancellations retain a `planner_turn_preemption` log receipt with the cause,
+downstream session, active tool call IDs, and whether cancellation was sent. Queued-input
+and shutdown cancellations use the same receipt with their own causes. These receipts
+contain no tool arguments or results and do not prove whether an interrupted action took
+effect. The handoff briefing carries its cancellation receipt and requires reconciliation
+of actual results and current custody before retrying failed calls.
 
 Native `/compact` remains available through supporting adapters. This automatic
 mechanism uses a deterministic replacement because native compaction summarizes
@@ -950,6 +966,11 @@ and retained-output limit through ACP `terminal/create` and returns immediately.
 The router also instructs downstream models to use it instead of an adapter's
 private `run_in_background` mode, so the host client can persist the process,
 show its output and status, and cancel it independently of foreground turns.
+
+Cancellation stops and releases every terminal owned by the waiting turn, even
+when a terminal RPC fails at the same time. An RPC failure without cancellation
+keeps the operations available for the next turn to collect; automatic router
+wakes also preserve running operations.
 
 ## Project MCP servers: one sign-in for every agent
 

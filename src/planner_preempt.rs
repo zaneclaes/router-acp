@@ -249,9 +249,29 @@ pub async fn cancel_for_interrupt(shared: &Shared, sid: &str) -> bool {
     true
 }
 
-/// Cancel the router-owned turn for queued input and wait for it to end.
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Reason {
+    QueuedInput,
+    ContextHandoff,
+    Shutdown,
+}
+
+/// Router intent and transport acceptance, not proof that a tool was killed or
+/// that its effects were rolled back. Never retain tool arguments or results.
+#[derive(Clone, serde::Serialize)]
+pub struct Preemption {
+    reason: Reason,
+    at: i64,
+    downstream_session_id: Option<String>,
+    active_tool_call_ids: Vec<String>,
+    cancel_sent: bool,
+    background_cancel_sent: bool,
+}
+
+/// Cancel the parent turn for the named cause and wait for it to end.
 /// `false` when it did not end in time (the input must then queue).
-pub async fn preempt(shared: &Shared, sid: &str) -> bool {
+pub async fn preempt(shared: &Shared, sid: &str, reason: Reason) -> bool {
     with_runtime(shared, sid, |rt| rt.preempted = true);
     let pin = shared
         .with_session(sid, |s| {
@@ -259,17 +279,51 @@ pub async fn preempt(shared: &Shared, sid: &str) -> bool {
             s.pin.clone()
         })
         .flatten();
+    let active_tool_call_ids = shared
+        .turn_progress
+        .lock()
+        .unwrap()
+        .get(sid)
+        .map(|progress| progress.active_tools.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut receipt = Preemption {
+        reason,
+        at: chrono::Utc::now().timestamp(),
+        downstream_session_id: pin.as_ref().map(|pin| pin.downstream_sid.clone()),
+        active_tool_call_ids,
+        cancel_sent: false,
+        background_cancel_sent: false,
+    };
     if let Some(interrupt) = shared.background_interrupts.lock().unwrap().remove(sid) {
-        let _ = interrupt.send(crate::session::BackgroundInterrupt::Cancel);
+        receipt.background_cancel_sent = interrupt
+            .send(crate::session::BackgroundInterrupt::Cancel)
+            .is_ok();
     }
     if let Some(pin) = pin
         && let Some(conn) = shared.target_conn(&pin.process_key)
     {
-        let _ = conn.send_notification(CancelNotification::new(pin.downstream_sid.clone()));
+        receipt.cancel_sent = conn
+            .send_notification(CancelNotification::new(pin.downstream_sid.clone()))
+            .is_ok();
+    }
+    let detail = serde_json::to_value(&receipt).expect("scalar preemption receipt");
+    shared.state.lock().unwrap().log(
+        sid,
+        &crate::state::LogEntry {
+            kind: "planner_turn_preemption".into(),
+            role: "router".into(),
+            summary: detail["reason"].as_str().unwrap().into(),
+            detail: Some(detail.clone()),
+            ..Default::default()
+        },
+    );
+    if matches!(reason, Reason::ContextHandoff) {
+        shared.with_session(sid, |s| s.parent_handoff.preemption = Some(receipt));
     }
     tracing::warn!(
         session = sid,
-        "queued input preempts a router-owned planner turn: cancelled it; pending input runs next"
+        receipt = %detail,
+        "router requested parent turn cancellation; reconcile interrupted tool effects"
     );
     let started = std::time::Instant::now();
     while router_turn_in_flight(shared, sid) {

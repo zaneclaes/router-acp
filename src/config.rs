@@ -2398,12 +2398,11 @@ impl Config {
     /// (`family_choice`). A bare model id names that model on every agent declaring it.
     pub fn resolve_reference(&self, reference: &str) -> Vec<CandidateId> {
         let reference = reference.trim();
-        if let Some(id) = CandidateId::parse(reference) {
-            if let Some(agent) = self.declared_agent(&id.agent)
-                && agent.models.iter().any(|model| model.id == id.model)
-            {
-                return vec![CandidateId::new(&agent.name, id.model)];
-            }
+        if let Some(id) = CandidateId::parse(reference)
+            && let Some(agent) = self.declared_agent(&id.agent)
+            && agent.models.iter().any(|model| model.id == id.model)
+        {
+            return vec![CandidateId::new(&agent.name, id.model)];
         }
         let (scope, name) = match reference.split_once('/') {
             Some((scope, name)) => (Some(scope), name),
