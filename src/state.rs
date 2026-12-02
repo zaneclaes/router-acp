@@ -1933,11 +1933,34 @@ impl StateFile {
                 "invalid tool call identity"
             );
             let omitted = total - operations.len() as i64;
+            // Runs retain many historical releases and verbose audit evidence. The
+            // handoff needs their identities and current states, not another copy of
+            // every guide, checkpoint evidence body and advisory explanation.
+            let releases = document.get("releases").and_then(serde_json::Value::as_object)
+                .ok_or_else(|| anyhow::anyhow!("release records are unavailable"))?
+                .iter().map(|(id, release)| {
+                    let checkpoints = release.get("checkpoints").and_then(serde_json::Value::as_array);
+                    let latest = checkpoints.and_then(|items| items.last());
+                    let build = latest.and_then(|item| item.pointer("/evidence/ci-build"))
+                        .and_then(serde_json::Value::as_str).and_then(|value| value.parse::<u64>().ok());
+                    (id.clone(), serde_json::json!({
+                        "candidate": release.get("candidate"), "superseded_by": release.get("superseded_by"),
+                        "stage": latest.and_then(|item| item.get("stage")),
+                        "revision": latest.and_then(|item| item.get("revision")), "ci_build": build,
+                        "checkpoint_count": checkpoints.map(Vec::len),
+                    }))
+                }).collect::<serde_json::Map<_, _>>();
+            let observations = document.get("observations").and_then(serde_json::Value::as_object)
+                .ok_or_else(|| anyhow::anyhow!("observation records are unavailable"))?
+                .iter().map(|(id, observation)| (id.clone(), serde_json::json!({
+                    "revision": observation.get("revision"), "reference": observation.get("reference"),
+                    "state": observation.get("state"),
+                }))).collect::<serde_json::Map<_, _>>();
             let value = serde_json::json!({
                 "session_id": sid, "run_revision": revision, "continuation_saved_at_ms": since,
                 "observed_at_ms": chrono::Utc::now().timestamp_millis(),
                 "complete": omitted == 0, "omitted": omitted, "operations": operations,
-                "releases": document.get("releases"), "observations": document.get("observations"),
+                "releases": releases, "observations": observations,
             });
             anyhow::ensure!(
                 value.to_string().len() <= 1_048_576,
@@ -4270,8 +4293,11 @@ mod tests {
             0,
             &serde_json::json!({
                 "continuation": {"saved_at_ms": 100_500, "text": "push candidate-a"},
-                "releases": {"release-b": {"revision": "candidate-b", "stage": "pushed"}},
-                "observations": {"build-b": {"build_number": 17271, "state": "running"}}
+                "releases": {"release-b": {"candidate": "candidate-b", "checkpoints": [
+                    {"revision": "candidate-b", "stage": "staging-deployed", "evidence": {"ci-build": "17271"}}
+                ]}},
+                "observations": {"ci:staging": {"revision": "candidate-b", "reference": "staging", "state": "pending",
+                    "evidence": "private audit detail ".repeat(100_000)}}
             }),
         )
         .unwrap();
@@ -4323,8 +4349,13 @@ mod tests {
         assert_eq!(pushed["exit_code"], 0);
         assert!(pushed["input_event"].as_i64().unwrap() < pushed["output_event"].as_i64().unwrap());
         assert!(pushed["output_event"].as_i64().unwrap() < pushed["last_event"].as_i64().unwrap());
-        assert_eq!(handoff["releases"]["release-b"]["revision"], "candidate-b");
-        assert_eq!(handoff["observations"]["build-b"]["build_number"], 17271);
+        assert_eq!(handoff["releases"]["release-b"]["candidate"], "candidate-b");
+        assert_eq!(
+            handoff["releases"]["release-b"]["stage"],
+            "staging-deployed"
+        );
+        assert_eq!(handoff["releases"]["release-b"]["ci_build"], 17271);
+        assert_eq!(handoff["observations"]["ci:staging"]["state"], "pending");
         assert!(!handoff.to_string().contains("private"));
         assert!(calls[0]["exit_code"].is_null());
         assert!(reader.parent_operations("r1", 2).is_err());

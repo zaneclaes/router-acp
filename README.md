@@ -613,11 +613,12 @@ router-acp state-query --config ~/.config/router-acp/router.yaml v1 parent-opera
 ```
 
 Every command prints one JSON object with `version: 1`, `command`, and `data`.
-`parent-operations` reads the current planner revision, releases, observations and
+`parent-operations` reads the current planner revision, release/observation identities and states, and
 parent tool receipts in one read-only snapshot. It includes calls updated since
 the saved continuation and older unfinished calls, with input/output event IDs
 and an integer process exit only when recorded. It excludes raw tool bodies and
-titles. Transport completion is not operation success; a background start may
+titles, historical checkpoint bodies and verbose audit evidence. Release summaries retain
+the latest checkpoint's exact `ci-build` number when present. Transport completion is not operation success; a background start may
 have returned while its work continues. At most 512 calls are returned, with
 explicit `complete` and `omitted` fields. A host can consume this installed CLI
 while an older native owner and all its children keep running.
