@@ -4300,7 +4300,7 @@ mod tests {
         ] {
             s.log(
                 "r1",
-                LogEntry {
+                &LogEntry {
                     kind: "session_update".into(),
                     detail: Some(detail),
                     ..Default::default()
