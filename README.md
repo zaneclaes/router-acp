@@ -967,6 +967,11 @@ The router also instructs downstream models to use it instead of an adapter's
 private `run_in_background` mode, so the host client can persist the process,
 show its output and status, and cancel it independently of foreground turns.
 
+Cancellation stops and releases every terminal owned by the waiting turn, even
+when a terminal RPC fails at the same time. An RPC failure without cancellation
+keeps the operations available for the next turn to collect; automatic router
+wakes also preserve running operations.
+
 ## Project MCP servers: one sign-in for every agent
 
 Remote MCP servers that sign in with OAuth (Datadog, Buildkite, a private

@@ -236,6 +236,9 @@ struct Observed {
     hang_first_terminal: bool,
     terminal_wait_failures: usize,
     terminal_output_failures: usize,
+    /// Deliver cancellation state at the failed RPC boundary, without relying
+    /// on executor scheduling to make the error and cancellation race.
+    on_terminal_failure: Option<Box<dyn FnOnce() + Send>>,
     /// Answer `terminal/wait_for_exit` only after this long, like a watcher
     /// whose condition fires later.
     terminal_exit_after: Option<Duration>,
@@ -453,6 +456,9 @@ where
                             let mut state = observed.lock().unwrap();
                             if state.terminal_wait_failures > 0 {
                                 state.terminal_wait_failures -= 1;
+                                if let Some(on_failure) = state.on_terminal_failure.take() {
+                                    on_failure();
+                                }
                                 return responder
                                     .respond_with_result(Err(AcpError::internal_error()));
                             }
@@ -538,6 +544,9 @@ where
                             let mut state = observed.lock().unwrap();
                             if state.terminal_output_failures > 0 {
                                 state.terminal_output_failures -= 1;
+                                if let Some(on_failure) = state.on_terminal_failure.take() {
+                                    on_failure();
+                                }
                                 return responder
                                     .respond_with_result(Err(AcpError::internal_error()));
                             }
@@ -1068,9 +1077,10 @@ async fn managed_background_delivers_later_completion_before_first_terminal_exit
 }
 
 #[tokio::test]
-async fn managed_background_rpc_failure_retains_operations_for_next_turn() {
-    // Both wait and output failures must leave every operation collectable.
-    for fail_wait in [true, false] {
+async fn managed_background_rpc_failure_respects_cancellation_and_retains_uncancelled_operations() {
+    // Each RPC boundary has two distinct outcomes: cancellation stops every
+    // terminal; a transport error alone preserves them for collection.
+    for (fail_wait, cancel) in [(true, false), (false, false), (true, true), (false, true)] {
         let state = temp_state_file("managed-background-rpc-recovery");
         // SAFETY: every helper-enabled test uses the same executable.
         unsafe { std::env::set_var("ROUTER_ACP_HELPER_EXE", router_exe()) };
@@ -1079,7 +1089,7 @@ async fn managed_background_rpc_failure_retains_operations_for_next_turn() {
             state.display(),
             agent_yaml("mock", &[("m1", 1)], &[])
         );
-        run_test(yaml, async move |cx, observed| {
+        run_test_shared(yaml, async move |cx, observed, shared| {
             init_with_terminals(&cx).await?;
             let sid = new_session(&cx).await?.session_id.0.to_string();
             {
@@ -1090,21 +1100,45 @@ async fn managed_background_rpc_failure_retains_operations_for_next_turn() {
                 } else {
                     state.terminal_output_failures = 1;
                 }
+                if cancel {
+                    let sid = sid.clone();
+                    state.on_terminal_failure = Some(Box::new(move || {
+                        // Model cancellation delivered while the RPC is in
+                        // flight, after the wait's early cancellation check.
+                        assert!(
+                            shared.background_interrupts.lock().unwrap().contains_key(&sid)
+                        );
+                        shared
+                            .with_session(&sid, |session| session.cancelled = true)
+                            .unwrap();
+                    }));
+                }
             }
-            assert!(
-                prompt_text(
-                    &cx,
-                    &sid,
-                    "BACKGROUND_START:running-operation\nBACKGROUND_START:finished-operation"
-                )
-                .await
-                .is_err()
-            );
+            let result = prompt_text(
+                &cx,
+                &sid,
+                "BACKGROUND_START:running-operation\nBACKGROUND_START:finished-operation",
+            )
+            .await;
+            let terminals = vec![
+                "managed-terminal-1".to_string(),
+                "managed-terminal-2".to_string(),
+            ];
+            if cancel {
+                assert_eq!(result?.stop_reason, StopReason::Cancelled);
+            } else {
+                assert!(result.is_err());
+            }
             {
                 let mut state = observed.lock().unwrap();
                 assert_eq!(state.terminal_creates.len(), 2);
-                assert!(state.terminal_kills.is_empty());
-                assert!(state.terminal_releases.is_empty());
+                if cancel {
+                    assert_eq!(state.terminal_kills, terminals);
+                    assert_eq!(state.terminal_releases, terminals);
+                } else {
+                    assert!(state.terminal_kills.is_empty());
+                    assert!(state.terminal_releases.is_empty());
+                }
                 state.hang_first_terminal = false;
             }
             assert_eq!(
@@ -1116,16 +1150,16 @@ async fn managed_background_rpc_failure_retains_operations_for_next_turn() {
             let text = agent_text(&observed, &sid);
             assert_eq!(
                 text.matches("Terminal managed-terminal-1 exited").count(),
-                1
+                usize::from(!cancel)
             );
             assert_eq!(
                 text.matches("Terminal managed-terminal-2 exited").count(),
-                1
+                usize::from(!cancel)
             );
             let state = observed.lock().unwrap();
             assert_eq!(state.terminal_creates.len(), 2);
-            assert!(state.terminal_kills.is_empty());
-            assert!(state.terminal_releases.is_empty());
+            assert_eq!(state.terminal_kills.len(), if cancel { 2 } else { 0 });
+            assert_eq!(state.terminal_releases.len(), if cancel { 2 } else { 0 });
             Ok(())
         })
         .await;
