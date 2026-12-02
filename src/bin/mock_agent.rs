@@ -1671,7 +1671,7 @@ async fn main() {
             on_receive_request!(),
         )
         .on_receive_notification(
-            move |notif: CancelNotification, cx| {
+            move |notif: CancelNotification, cx: ConnectionTo<ClientRole>| {
                 let mock = m_cancel.clone();
                 async move {
                     let sid = notif.session_id.0.to_string();
