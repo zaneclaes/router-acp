@@ -663,6 +663,17 @@ impl StateStore {
             .unwrap_or_else(|| Err(missing_shard(sid).to_string()))
     }
 
+    /// Read current parent call receipts without resuming or mutating its owner.
+    pub fn parent_operations(
+        &self,
+        sid: &str,
+        min_revision: u64,
+    ) -> Result<serde_json::Value, String> {
+        self.with_file(sid, |file| file.parent_operations(sid, min_revision))
+            .map_err(|error| error.to_string())?
+            .unwrap_or_else(|| Err(missing_shard(sid).to_string()))
+    }
+
     /// The stored revision of `sid`'s planner run, without reading its document.
     pub fn planner_revision(&self, sid: &str) -> Result<Option<u64>, String> {
         self.with_file(sid, |file| file.planner_revision(sid))
@@ -1856,6 +1867,85 @@ impl StateFile {
                     .map_err(|error| error.to_string())
             })
             .transpose()
+    }
+
+    // One read-only snapshot binds the resume-note boundary, current release/build
+    // records and parent call identities. No raw command, title, output or prompt is
+    // exposed. Transport completion is deliberately not a process-success verdict.
+    fn parent_operations(&self, sid: &str, min_revision: u64) -> Result<serde_json::Value, String> {
+        let read = || -> anyhow::Result<serde_json::Value> {
+            let tx = self.conn.unchecked_transaction()?;
+            let (revision, document) = self
+                .planner_run(sid)
+                .map_err(anyhow::Error::msg)?
+                .ok_or_else(|| anyhow::anyhow!("planner run is absent"))?;
+            anyhow::ensure!(
+                revision >= min_revision,
+                "planner state predates the host request"
+            );
+            let since = match document.pointer("/continuation/saved_at_ms") {
+                None | Some(serde_json::Value::Null) => 0,
+                Some(value) => value
+                    .as_i64()
+                    .filter(|n| *n >= 0)
+                    .ok_or_else(|| anyhow::anyhow!("invalid continuation timestamp"))?,
+            };
+            let total: i64 = tx.query_row(
+                "SELECT count(*) FROM tool_calls WHERE router_session_id=?1 AND (updated_at>=?2 OR completed_at IS NULL)",
+                params![sid, since / 1000], |row| row.get(0))?;
+            let mut statement = tx.prepare(
+                "WITH selected AS MATERIALIZED (SELECT tool_call_id,status,started_at,updated_at,completed_at FROM tool_calls
+                 WHERE router_session_id=?1 AND (updated_at>=?2 OR completed_at IS NULL)
+                 ORDER BY completed_at IS NULL DESC,updated_at DESC,tool_call_id LIMIT 512),
+                 events AS (SELECT json_extract(detail,'$.toolCallId') call_id,max(id) last_event,
+                   max(CASE WHEN json_type(detail,'$.rawInput')='object' THEN id END) input_event,
+                   max(CASE WHEN json_type(detail,'$.rawOutput') IS NOT NULL
+                     AND json_type(detail,'$.rawOutput')<>'null' THEN id END) output_event
+                   FROM session_log WHERE router_session_id=?1 AND kind IN ('session_update','tool_call')
+                     AND json_extract(detail,'$.toolCallId') IN (SELECT tool_call_id FROM selected)
+                   GROUP BY json_extract(detail,'$.toolCallId'))
+                 SELECT s.tool_call_id,s.status,s.started_at,s.updated_at,s.completed_at,
+                   e.last_event,e.input_event,e.output_event,
+                   CASE WHEN json_type(o.detail,'$.rawOutput.exit_code')='integer'
+                     THEN json_extract(o.detail,'$.rawOutput.exit_code') END
+                 FROM selected s LEFT JOIN events e ON e.call_id=s.tool_call_id
+                   LEFT JOIN session_log o ON o.id=e.output_event
+                 ORDER BY s.completed_at IS NULL DESC,s.updated_at DESC,s.tool_call_id")?;
+            let operations = statement.query_map(params![sid, since / 1000], |row| {
+                Ok(serde_json::json!({
+                    "call_id": row.get::<_, String>(0)?, "transport_status": row.get::<_, String>(1)?,
+                    "started_at": row.get::<_, i64>(2)?, "updated_at": row.get::<_, i64>(3)?,
+                    "completed_at": row.get::<_, Option<i64>>(4)?,
+                    "last_event": row.get::<_, Option<i64>>(5)?,
+                    "input_event": row.get::<_, Option<i64>>(6)?,
+                    "output_event": row.get::<_, Option<i64>>(7)?,
+                    "exit_code": row.get::<_, Option<i64>>(8)?,
+                }))
+            })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            anyhow::ensure!(
+                operations
+                    .iter()
+                    .all(|op| op["call_id"].as_str().is_some_and(|id| !id.is_empty()
+                        && id.len() <= 512
+                        && id
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "_-.:/".contains(c)))),
+                "invalid tool call identity"
+            );
+            let omitted = total - operations.len() as i64;
+            let value = serde_json::json!({
+                "session_id": sid, "run_revision": revision, "continuation_saved_at_ms": since,
+                "observed_at_ms": chrono::Utc::now().timestamp_millis(),
+                "complete": omitted == 0, "omitted": omitted, "operations": operations,
+                "releases": document.get("releases"), "observations": document.get("observations"),
+            });
+            anyhow::ensure!(
+                value.to_string().len() <= 1_048_576,
+                "parent operation projection is oversized"
+            );
+            Ok(value)
+        };
+        read().map_err(|error| error.to_string())
     }
 
     /// Optimistic concurrency protects planner receipts, assignments, and
@@ -4168,6 +4258,96 @@ mod tests {
         s.upsert("r2".into(), session("claude"));
         s.set_cost_usd("r2", 0.10);
         assert!(!s.get("r2").unwrap().cost_estimated);
+    }
+
+    #[test]
+    fn parent_operations_preserve_newer_effects_beside_a_stale_resume_note() {
+        let (dir, s) = store();
+        s.upsert("r1".into(), session("claude"));
+        s.upsert("r2".into(), session("claude"));
+        s.save_planner_run(
+            "r1",
+            0,
+            &serde_json::json!({
+                "continuation": {"saved_at_ms": 100_500, "text": "push candidate-a"},
+                "releases": {"release-b": {"revision": "candidate-b", "stage": "pushed"}},
+                "observations": {"build-b": {"build_number": 17271, "state": "running"}}
+            }),
+        )
+        .unwrap();
+        for (sid, id, status, updated, completed) in [
+            ("r1", "old-done", "completed", 99, Some(99)),
+            ("r1", "old-running", "running", 99, None),
+            ("r1", "push-b", "completed", 101, Some(101)),
+            ("r1", "same-second", "failed", 100, Some(100)),
+            ("r2", "foreign", "completed", 102, Some(102)),
+        ] {
+            s.record_tool_call(
+                sid,
+                id,
+                "private command",
+                status,
+                None,
+                &serde_json::json!({}),
+            );
+            s.legacy.conn.execute("UPDATE tool_calls SET started_at=90,updated_at=?3,completed_at=?4 WHERE router_session_id=?1 AND tool_call_id=?2",
+                params![sid, id, updated, completed]).unwrap();
+        }
+        for detail in [
+            serde_json::json!({"toolCallId":"push-b", "rawInput":{"CommandLine":"private command"}}),
+            serde_json::json!({"toolCallId":"push-b", "rawOutput":{"exit_code":0,"output":"private output"}}),
+            serde_json::json!({"toolCallId":"push-b", "status":"completed"}),
+        ] {
+            s.log(
+                "r1",
+                LogEntry {
+                    kind: "session_update".into(),
+                    detail: Some(detail),
+                    ..Default::default()
+                },
+            );
+        }
+        let reader =
+            StateStore::open_readonly(&dir.path().join("state.db"), Retention::default()).unwrap();
+        let handoff = reader.parent_operations("r1", 1).unwrap();
+        assert_eq!(handoff["complete"], true);
+        let calls = handoff["operations"].as_array().unwrap();
+        assert_eq!(
+            calls
+                .iter()
+                .map(|call| call["call_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["old-running", "push-b", "same-second"]
+        );
+        let pushed = &calls[1];
+        assert_eq!(pushed["exit_code"], 0);
+        assert!(pushed["input_event"].as_i64().unwrap() < pushed["output_event"].as_i64().unwrap());
+        assert!(pushed["output_event"].as_i64().unwrap() < pushed["last_event"].as_i64().unwrap());
+        assert_eq!(handoff["releases"]["release-b"]["revision"], "candidate-b");
+        assert_eq!(handoff["observations"]["build-b"]["build_number"], 17271);
+        assert!(!handoff.to_string().contains("private"));
+        assert!(calls[0]["exit_code"].is_null());
+        assert!(reader.parent_operations("r1", 2).is_err());
+        assert!(reader.parent_operations("missing", 0).is_err());
+        // A large history cannot silently turn the bounded handoff into a complete inventory.
+        for i in 0..513 {
+            s.record_tool_call(
+                "r1",
+                &format!("extra-{i}"),
+                "private",
+                "completed",
+                None,
+                &serde_json::json!({}),
+            );
+        }
+        let bounded = reader.parent_operations("r1", 1).unwrap();
+        assert_eq!(bounded["complete"], false);
+        assert_eq!(
+            bounded["omitted"].as_u64().unwrap()
+                + bounded["operations"].as_array().unwrap().len() as u64,
+            516
+        );
+        assert_eq!(s.planner_run("r1").unwrap().unwrap().0, 1);
     }
 
     #[test]

@@ -609,9 +609,18 @@ router-acp state-query --config ~/.config/router-acp/router.yaml v1 health
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 delegation-report
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 transcript --session rtr-…
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 planner-works --session rtr-… --min-revision 42 --work work-a work-b
+router-acp state-query --config ~/.config/router-acp/router.yaml v1 parent-operations --session rtr-… --min-revision 42
 ```
 
 Every command prints one JSON object with `version: 1`, `command`, and `data`.
+`parent-operations` reads the current planner revision, releases, observations and
+parent tool receipts in one read-only snapshot. It includes calls updated since
+the saved continuation and older unfinished calls, with input/output event IDs
+and an integer process exit only when recorded. It excludes raw tool bodies and
+titles. Transport completion is not operation success; a background start may
+have returned while its work continues. At most 512 calls are returned, with
+explicit `complete` and `omitted` fields. A host can consume this installed CLI
+while an older native owner and all its children keep running.
 `session` includes metadata and title. `title` returns only a title.
 `delegates` accepts one or more parent ids and returns every child panel in one
 call. Each child includes its chronological log, parsed routing, token and
