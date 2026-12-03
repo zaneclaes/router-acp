@@ -721,12 +721,16 @@ mod native {
             if disappeared(&error) {
                 return Err(error);
             }
-            let mut short = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::uninit();
-            let short_size = std::mem::size_of::<libc::proc_bsdshortinfo>() as i32;
+            // sys/proc_info.h proc_bsdshortinfo (64 bytes): four u32s,
+            // 16-byte comm, then flags, uid/gid, real uid/gid, saved uid/gid, rfu.
+            // The pinned libc predates its Rust binding. Never read the comm bytes.
+            const PROC_PIDT_SHORTBSDINFO: i32 = 13;
+            let mut short = std::mem::MaybeUninit::<[u32; 16]>::uninit();
+            let short_size = std::mem::size_of::<[u32; 16]>() as i32;
             let short_returned = unsafe {
                 libc::proc_pidinfo(
                     pid,
-                    libc::PROC_PIDT_SHORTBSDINFO,
+                    PROC_PIDT_SHORTBSDINFO,
                     0,
                     short.as_mut_ptr().cast(),
                     short_size,
@@ -737,12 +741,7 @@ mod native {
                 .flatten();
             let short = (short_returned == short_size).then(|| {
                 let short = unsafe { short.assume_init() };
-                (
-                    short.pbsi_status,
-                    short.pbsi_flags,
-                    short.pbsi_uid,
-                    short.pbsi_ruid,
-                )
+                (short[3], short[8], short[9], short[11])
             });
             return Err(io::Error::new(
                 error.kind(),
