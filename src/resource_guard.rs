@@ -438,6 +438,7 @@ fn watch_with(
     let mut entire = Tree::new(root);
     let mut owned = Tree::new(owner);
     host.ready()?;
+    let mut denied_sample = false;
     loop {
         let sample = (|| -> io::Result<_> {
             // An unavailable tracked identity must not erase ownership or look like exit.
@@ -511,7 +512,10 @@ fn watch_with(
             Ok(None)
         })();
         match sample {
-            Ok(None) => host.pause(),
+            Ok(None) => {
+                denied_sample = false;
+                host.pause();
+            }
             Ok(Some((all, _))) => {
                 if all {
                     host.stop(&mut entire, me);
@@ -520,6 +524,17 @@ fn watch_with(
                     host.stop(&mut owned, owner_pid);
                 }
                 return Ok(());
+            }
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && !denied_sample => {
+                // A setuid exec can briefly deny both identity and footprint reads.
+                // Retain ownership and require a complete new sample at the next
+                // ordinary interval. Never substitute old counters or infer exit.
+                denied_sample = true;
+                let _ = writeln!(
+                    io::stderr(),
+                    "AGENT_RESOURCES_RECHECK: resource telemetry denied: {error}"
+                );
+                host.pause();
             }
             Err(error) => {
                 let _ = writeln!(
@@ -1368,7 +1383,7 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq)]
     enum Unavailable {
         Resources,
         Processes,
@@ -1385,9 +1400,15 @@ mod tests {
         stopped: Vec<(Vec<i32>, i32)>,
         parent_exited: bool,
         per_pid_error: Option<(i32, io::ErrorKind)>,
+        recover_after_denial: bool,
+        close_after_round: usize,
     }
 
     impl Fixture {
+        fn is_unavailable(&self, phase: Unavailable) -> bool {
+            self.unavailable == Some(phase) && (!self.recover_after_denial || self.rounds == 1)
+        }
+
         fn new() -> Self {
             Self {
                 readings: [Ok(healthy()), Ok(healthy())].into(),
@@ -1398,6 +1419,8 @@ mod tests {
                 stopped: vec![],
                 parent_exited: false,
                 per_pid_error: None,
+                recover_after_denial: false,
+                close_after_round: 2,
             }
         }
 
@@ -1408,7 +1431,7 @@ mod tests {
 
     impl WatchIo for Fixture {
         fn resources(&mut self) -> io::Result<Resources> {
-            if self.rounds > 0 && matches!(self.unavailable, Some(Unavailable::Resources)) {
+            if self.rounds > 0 && self.is_unavailable(Unavailable::Resources) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             self.readings
@@ -1422,8 +1445,11 @@ mod tests {
         ) -> io::Result<BTreeMap<i32, Process>> {
             self.rounds += 1;
             // A changed loop must fail deterministically rather than hang the test.
-            assert!(self.rounds <= 2, "watchdog ignored the terminal event");
-            if matches!(self.unavailable, Some(Unavailable::Processes)) {
+            assert!(
+                self.rounds <= self.close_after_round,
+                "watchdog ignored the terminal event"
+            );
+            if self.is_unavailable(Unavailable::Processes) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             let mut rows = BTreeMap::from([
@@ -1438,7 +1464,9 @@ mod tests {
             }
             // Use the same per-PID collection boundary as both native platforms.
             // Omit the failed PID from enumeration too, to exercise tracked rereads.
-            let failed = self.per_pid_error.filter(|_| self.rounds == 2);
+            let failed = self
+                .per_pid_error
+                .filter(|_| self.rounds >= 2 && (!self.recover_after_denial || self.rounds == 2));
             let pids = rows.keys().copied().filter(|pid| {
                 !required.iter().any(|(required, _)| required == pid)
                     || failed.is_none_or(|(bad, _)| bad != *pid)
@@ -1458,17 +1486,17 @@ mod tests {
         }
 
         fn footprint(&mut self, _: &Process, _: &'static str) -> io::Result<u64> {
-            if matches!(self.unavailable, Some(Unavailable::Footprint)) {
+            if self.is_unavailable(Unavailable::Footprint) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             Ok(GIB)
         }
 
         fn control_closed(&mut self) -> io::Result<bool> {
-            if matches!(self.unavailable, Some(Unavailable::Control)) {
+            if self.is_unavailable(Unavailable::Control) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            Ok(self.rounds == 2)
+            Ok(self.rounds == self.close_after_round)
         }
 
         fn ready(&mut self) -> io::Result<()> {
@@ -1528,6 +1556,8 @@ mod tests {
         ] {
             let mut host = Fixture::new();
             host.unavailable = Some(unavailable);
+            host.close_after_round = 3;
+            host.readings.push_back(Ok(healthy()));
             assert!(host.run().is_err());
             assert!(host.ready);
             let owned = if matches!(unavailable, Unavailable::Processes) {
@@ -1536,7 +1566,7 @@ mod tests {
                 vec![10, 11]
             };
             assert_eq!(host.stopped, [(owned, 99)]);
-            assert_eq!(host.pauses, 0);
+            assert_eq!(host.pauses, 1);
         }
     }
 
@@ -1547,6 +1577,48 @@ mod tests {
         assert!(host.ready);
         assert_eq!(host.pauses, 1);
         assert_eq!(host.stopped, [(vec![11], 10)]);
+    }
+
+    #[test]
+    fn a_transient_denial_requires_fresh_telemetry_before_work_continues() {
+        for unavailable in [Unavailable::Processes, Unavailable::Footprint] {
+            // The retry must reach the fresh memory-pressure violation. Treating
+            // denied data as zero, or reusing healthy counters, would miss it.
+            let mut host = Fixture::new();
+            host.unavailable = Some(unavailable);
+            host.recover_after_denial = true;
+            host.close_after_round = 3;
+            let mut pressure = healthy();
+            pressure.pressure = 2;
+            host.readings = if unavailable == Unavailable::Footprint {
+                [Ok(healthy()), Ok(healthy()), Ok(pressure)].into()
+            } else {
+                [Ok(healthy()), Ok(pressure)].into()
+            };
+            host.run().unwrap();
+            assert_eq!(host.stopped, [(vec![10, 11], 99)]);
+            assert_eq!(host.pauses, 1);
+        }
+
+        // A child denied after discovery remains owned through recovery and is
+        // cleaned up normally when the controller closes its control channel.
+        let mut host = Fixture::new();
+        host.per_pid_error = Some((11, io::ErrorKind::PermissionDenied));
+        host.recover_after_denial = true;
+        host.close_after_round = 4;
+        host.readings.push_back(Ok(healthy()));
+        host.run().unwrap();
+        assert_eq!(host.stopped, [(vec![11], 10)]);
+        assert_eq!(host.pauses, 3);
+    }
+
+    #[test]
+    fn malformed_identity_is_not_retried() {
+        let mut host = Fixture::new();
+        host.per_pid_error = Some((11, io::ErrorKind::InvalidData));
+        assert_eq!(host.run().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(host.pauses, 1);
+        assert_eq!(host.stopped, [(vec![10, 11], 99)]);
     }
 
     #[test]
@@ -1565,6 +1637,7 @@ mod tests {
         for (pid, role) in [(1, "launcher"), (10, "owner-root"), (11, "tracked")] {
             let mut host = Fixture::new();
             host.per_pid_error = Some((pid, io::ErrorKind::PermissionDenied));
+            host.close_after_round = 3;
             let error = host.run().unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
             let receipt = error.to_string();
@@ -1573,7 +1646,7 @@ mod tests {
             assert!(receipt.contains(&format!("operation={}", native::IDENTITY_OPERATION)));
             assert!(receipt.contains(&format!("role={role}")));
             assert!(receipt.contains(&format!("errno=Some({})", libc::EPERM)));
-            assert_eq!(host.pauses, 1);
+            assert_eq!(host.pauses, 2);
             assert_eq!(host.stopped, [(vec![10, 11], 99)]);
         }
     }
