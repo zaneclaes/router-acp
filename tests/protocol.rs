@@ -19982,9 +19982,21 @@ async fn shutdown_is_answered_over_the_wire_while_its_drain_runs() {
     let state = temp_state_file("shutdown-wire-answer");
     let log = temp_log("shutdown-wire-answer");
     let repo = planner_wire_repository();
+    // Dropping the fixture also releases the host after a panic. A fixed sleep
+    // leaves its child alive after the test runtime cancels the host shell.
+    let gate = tempfile::tempdir().unwrap();
+    let hold = gate.path().join("hold");
+    std::fs::write(&hold, "").unwrap();
+    let host_args = serde_json::to_string(&[
+        "-c",
+        "while [ -e \"$1\" ]; do sleep 0.01; done; printf '{}'",
+        "shutdown-test",
+        hold.to_str().unwrap(),
+    ])
+    .unwrap();
     let yaml = planner_wire_yaml(&state, &log).replacen(
         "routers:\n  planner:\n",
-        "routers:\n  planner:\n    shutdown: { command: /bin/sh, args: [\"-c\", \"sleep 20; echo {}\"], timeout_ms: 60000 }\n",
+        &format!("routers:\n  planner:\n    shutdown: {{ command: /bin/sh, args: {host_args}, timeout_ms: 60000 }}\n"),
         1,
     );
     run_test_shared(yaml, async |cx, _observed, shared| {
@@ -20004,7 +20016,7 @@ async fn shutdown_is_answered_over_the_wire_while_its_drain_runs() {
             ))
             .block_task(),
         );
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        wait_for_mock_prompt(&log, "SLEEP:40000").await;
         for _ in 0..2 {
             let request = agent_client_protocol::UntypedMessage::new(
                 "_router/planner_shutdown",
@@ -20019,8 +20031,34 @@ async fn shutdown_is_answered_over_the_wire_while_its_drain_runs() {
             .expect("the router answers while the drain runs")?;
             assert_eq!(answer["accepted"], serde_json::json!(true));
             assert!(router_acp::planner_shutdown::draining(&shared, &sid));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !router_acp::planner_shutdown::progress(&shared, &sid)
+                    .iter()
+                    .any(|event| event["phase"] == "saving")
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("shutdown reaches the held save host");
+            assert!(
+                router_acp::planner_shutdown::progress(&shared, &sid)
+                    .iter()
+                    .all(|event| event["phase"] != "saved")
+            );
         }
-        turn.abort();
+        std::fs::remove_file(&hold).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !router_acp::planner_shutdown::progress(&shared, &sid)
+                .iter()
+                .any(|event| event["phase"] == "drained")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("released save host completes the drain");
+        turn.await.unwrap()?;
         Ok(())
     })
     .await;
