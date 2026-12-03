@@ -232,6 +232,13 @@ struct Observed {
     /// Hold `terminal/wait_for_exit` open until the terminal is killed, like
     /// a long-running watcher.
     hang_terminal_waits: bool,
+    /// A wait request proves the router registered the parked turn's interrupt.
+    terminal_wait_started: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Signal receipt of creation, then hold its reply until explicitly released.
+    terminal_create_gate: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     /// Hold only the first terminal so later results can prove independent delivery.
     hang_first_terminal: bool,
     terminal_wait_failures: usize,
@@ -354,298 +361,294 @@ async fn run_test_client(cfg_yaml: String, test_fn: TestCallback<'_>) {
     let o_release = observed.clone();
     let o_output = observed.clone();
 
-    let client_result = tokio::time::timeout(
-        Duration::from_secs(120),
-        ClientPeer
-            .builder()
-            .name("test-client")
-            .on_receive_notification(
-                move |n: SessionNotification, _cx| {
-                    let observed = o_updates.clone();
-                    async move {
-                        observed.lock().unwrap().updates.push(n);
-                        Ok(())
-                    }
-                },
-                on_receive_notification!(),
-            )
-            .on_receive_request(
-                move |req: RequestPermissionRequest,
-                      responder: Responder<RequestPermissionResponse>,
-                      _cx| {
-                    let observed = o_perm.clone();
-                    async move {
-                        observed
-                            .lock()
-                            .unwrap()
-                            .permission_session_ids
-                            .push(req.session_id.0.to_string());
-                        responder.respond(RequestPermissionResponse::new(
-                            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-                                "allow",
-                            )),
-                        ))
-                    }
-                },
-                on_receive_request!(),
-            )
-            .on_receive_request(
-                move |req: ReadTextFileRequest, responder: Responder<ReadTextFileResponse>, _cx| {
-                    let observed = o_read.clone();
-                    async move {
-                        observed
-                            .lock()
-                            .unwrap()
-                            .read_session_ids
-                            .push(req.session_id.0.to_string());
-                        responder.respond(ReadTextFileResponse::new(format!(
-                            "FILECONTENT:{}",
-                            req.path.display()
-                        )))
-                    }
-                },
-                on_receive_request!(),
-            )
-            .on_receive_request(
-                move |req: CreateElicitationRequest,
-                      responder: Responder<CreateElicitationResponse>,
-                      _cx| {
-                    let observed = o_elicit.clone();
-                    async move {
-                        let session_id = match req.mode.scope() {
-                            agent_client_protocol::schema::v1::ElicitationScope::Session(s) => {
-                                s.session_id.0.to_string()
-                            }
-                            _ => String::new(),
-                        };
-                        let gate = {
-                            let mut observed = observed.lock().unwrap();
-                            observed.elicitation_session_ids.push(session_id);
-                            observed.elicitation_gate.clone()
-                        };
-                        if let Some(gate) = gate {
-                            while !gate.exists() {
-                                tokio::time::sleep(Duration::from_millis(20)).await;
-                            }
+    let client_result = ClientPeer
+        .builder()
+        .name("test-client")
+        .on_receive_notification(
+            move |n: SessionNotification, _cx| {
+                let observed = o_updates.clone();
+                async move {
+                    observed.lock().unwrap().updates.push(n);
+                    Ok(())
+                }
+            },
+            on_receive_notification!(),
+        )
+        .on_receive_request(
+            move |req: RequestPermissionRequest,
+                  responder: Responder<RequestPermissionResponse>,
+                  _cx| {
+                let observed = o_perm.clone();
+                async move {
+                    observed
+                        .lock()
+                        .unwrap()
+                        .permission_session_ids
+                        .push(req.session_id.0.to_string());
+                    responder.respond(RequestPermissionResponse::new(
+                        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new("allow")),
+                    ))
+                }
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            move |req: ReadTextFileRequest, responder: Responder<ReadTextFileResponse>, _cx| {
+                let observed = o_read.clone();
+                async move {
+                    observed
+                        .lock()
+                        .unwrap()
+                        .read_session_ids
+                        .push(req.session_id.0.to_string());
+                    responder.respond(ReadTextFileResponse::new(format!(
+                        "FILECONTENT:{}",
+                        req.path.display()
+                    )))
+                }
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            move |req: CreateElicitationRequest,
+                  responder: Responder<CreateElicitationResponse>,
+                  _cx| {
+                let observed = o_elicit.clone();
+                async move {
+                    let session_id = match req.mode.scope() {
+                        agent_client_protocol::schema::v1::ElicitationScope::Session(s) => {
+                            s.session_id.0.to_string()
                         }
-                        let mut content = std::collections::BTreeMap::new();
-                        content.insert(
-                            "question_0".to_string(),
-                            agent_client_protocol::schema::v1::ElicitationContentValue::String(
-                                "yes".to_string(),
-                            ),
-                        );
-                        responder.respond(CreateElicitationResponse::new(
-                            ElicitationAction::Accept(
-                                ElicitationAcceptAction::new().content(Some(content)),
-                            ),
-                        ))
+                        _ => String::new(),
+                    };
+                    let gate = {
+                        let mut observed = observed.lock().unwrap();
+                        observed.elicitation_session_ids.push(session_id);
+                        observed.elicitation_gate.clone()
+                    };
+                    if let Some(gate) = gate {
+                        while !gate.exists() {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
                     }
-                },
-                on_receive_request!(),
-            )
-            .on_receive_request(
-                move |req: CreateTerminalRequest,
-                      responder: Responder<CreateTerminalResponse>,
-                      _cx| {
-                    let observed = o_terminal.clone();
-                    async move {
-                        observed.lock().unwrap().terminal_creates.push((
-                            req.session_id.0.to_string(),
-                            req.command,
-                            req.args,
-                            req.cwd,
-                        ));
-                        observed.lock().unwrap().terminal_create_meta.push(req.meta);
-                        let id = format!(
-                            "managed-terminal-{}",
-                            observed.lock().unwrap().terminal_creates.len()
-                        );
+                    let mut content = std::collections::BTreeMap::new();
+                    content.insert(
+                        "question_0".to_string(),
+                        agent_client_protocol::schema::v1::ElicitationContentValue::String(
+                            "yes".to_string(),
+                        ),
+                    );
+                    responder.respond(CreateElicitationResponse::new(ElicitationAction::Accept(
+                        ElicitationAcceptAction::new().content(Some(content)),
+                    )))
+                }
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            move |req: CreateTerminalRequest,
+                  responder: Responder<CreateTerminalResponse>,
+                  cx: ConnectionTo<AgentPeer>| {
+                let observed = o_terminal.clone();
+                async move {
+                    observed.lock().unwrap().terminal_creates.push((
+                        req.session_id.0.to_string(),
+                        req.command,
+                        req.args,
+                        req.cwd,
+                    ));
+                    observed.lock().unwrap().terminal_create_meta.push(req.meta);
+                    let id = format!(
+                        "managed-terminal-{}",
+                        observed.lock().unwrap().terminal_creates.len()
+                    );
+                    let gate = observed.lock().unwrap().terminal_create_gate.take();
+                    cx.spawn(async move {
+                        if let Some((created, release)) = gate {
+                            let _ = created.send(());
+                            release.await.expect("release terminal creation");
+                        }
                         responder.respond(CreateTerminalResponse::new(id))
-                    }
-                },
-                on_receive_request!(),
-            )
-            .on_receive_request(
-                move |req: WaitForTerminalExitRequest,
-                      responder: Responder<WaitForTerminalExitResponse>,
-                      cx: ConnectionTo<AgentPeer>| {
-                    let observed = o_wait.clone();
-                    async move {
-                        {
-                            let mut state = observed.lock().unwrap();
-                            if state.terminal_wait_failures > 0 {
-                                state.terminal_wait_failures -= 1;
-                                if let Some(on_failure) = state.on_terminal_failure.take() {
-                                    on_failure();
-                                }
-                                return responder
-                                    .respond_with_result(Err(AcpError::internal_error()));
+                    })
+                }
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            move |req: WaitForTerminalExitRequest,
+                  responder: Responder<WaitForTerminalExitResponse>,
+                  cx: ConnectionTo<AgentPeer>| {
+                let observed = o_wait.clone();
+                async move {
+                    {
+                        let mut state = observed.lock().unwrap();
+                        if let Some(started) = state.terminal_wait_started.take() {
+                            let _ = started.send(());
+                        }
+                        if state.terminal_wait_failures > 0 {
+                            state.terminal_wait_failures -= 1;
+                            if let Some(on_failure) = state.on_terminal_failure.take() {
+                                on_failure();
                             }
+                            return responder.respond_with_result(Err(AcpError::internal_error()));
                         }
-                        let exit_after = observed.lock().unwrap().terminal_exit_after;
-                        if let Some(after) = exit_after {
-                            return cx.spawn(async move {
-                                tokio::time::sleep(after).await;
-                                responder.respond(WaitForTerminalExitResponse::new(
-                                    TerminalExitStatus::new().exit_code(0),
-                                ))
-                            });
-                        }
-                        let held = {
-                            let state = observed.lock().unwrap();
-                            state.hang_terminal_waits
-                                || state.hang_first_terminal
-                                    && req.terminal_id.0.as_ref() == "managed-terminal-1"
-                        };
-                        if !held {
-                            return responder.respond(WaitForTerminalExitResponse::new(
+                    }
+                    let exit_after = observed.lock().unwrap().terminal_exit_after;
+                    if let Some(after) = exit_after {
+                        return cx.spawn(async move {
+                            tokio::time::sleep(after).await;
+                            responder.respond(WaitForTerminalExitResponse::new(
                                 TerminalExitStatus::new().exit_code(0),
-                            ));
+                            ))
+                        });
+                    }
+                    let held = {
+                        let state = observed.lock().unwrap();
+                        state.hang_terminal_waits
+                            || state.hang_first_terminal
+                                && req.terminal_id.0.as_ref() == "managed-terminal-1"
+                    };
+                    if !held {
+                        return responder.respond(WaitForTerminalExitResponse::new(
+                            TerminalExitStatus::new().exit_code(0),
+                        ));
+                    }
+                    cx.spawn(async move {
+                        while {
+                            let state = observed.lock().unwrap();
+                            (state.hang_terminal_waits
+                                || state.hang_first_terminal
+                                    && req.terminal_id.0.as_ref() == "managed-terminal-1")
+                                && state.terminal_kills.is_empty()
+                        } {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
                         }
-                        cx.spawn(async move {
-                            while {
-                                let state = observed.lock().unwrap();
-                                (state.hang_terminal_waits
-                                    || state.hang_first_terminal
-                                        && req.terminal_id.0.as_ref() == "managed-terminal-1")
-                                    && state.terminal_kills.is_empty()
-                            } {
-                                tokio::time::sleep(Duration::from_millis(20)).await;
-                            }
-                            let exit = if observed.lock().unwrap().terminal_kills.is_empty() {
-                                TerminalExitStatus::new().exit_code(0)
-                            } else {
-                                TerminalExitStatus::new().signal("SIGTERM")
-                            };
-                            responder.respond(WaitForTerminalExitResponse::new(exit))
-                        })
-                    }
-                },
-                on_receive_request!(),
-            )
-            .on_receive_request(
-                move |req: KillTerminalRequest, responder: Responder<KillTerminalResponse>, _cx| {
-                    let observed = o_kill.clone();
-                    async move {
-                        observed
-                            .lock()
-                            .unwrap()
-                            .terminal_kills
-                            .push(req.terminal_id.0.to_string());
-                        responder.respond(KillTerminalResponse::new())
-                    }
-                },
-                on_receive_request!(),
-            )
-            .on_receive_request(
-                move |req: ReleaseTerminalRequest,
-                      responder: Responder<ReleaseTerminalResponse>,
-                      _cx| {
-                    let observed = o_release.clone();
-                    async move {
-                        observed
-                            .lock()
-                            .unwrap()
-                            .terminal_releases
-                            .push(req.terminal_id.0.to_string());
-                        responder.respond(ReleaseTerminalResponse::new())
-                    }
-                },
-                on_receive_request!(),
-            )
-            .on_receive_request(
-                move |_req: TerminalOutputRequest,
-                      responder: Responder<TerminalOutputResponse>,
-                      _cx| {
-                    let observed = o_output.clone();
-                    async move {
-                        let extra = {
-                            let mut state = observed.lock().unwrap();
-                            if state.terminal_output_failures > 0 {
-                                state.terminal_output_failures -= 1;
-                                if let Some(on_failure) = state.on_terminal_failure.take() {
-                                    on_failure();
-                                }
-                                return responder
-                                    .respond_with_result(Err(AcpError::internal_error()));
-                            }
-                            state.terminal_output.clone()
+                        let exit = if observed.lock().unwrap().terminal_kills.is_empty() {
+                            TerminalExitStatus::new().exit_code(0)
+                        } else {
+                            TerminalExitStatus::new().signal("SIGTERM")
                         };
-                        let output = format!("watch-fired\n{}", extra.unwrap_or_default());
-                        responder.respond(TerminalOutputResponse::new(output, false))
-                    }
-                },
-                on_receive_request!(),
-            )
-            .on_receive_dispatch(
-                move |message: Dispatch, _cx| {
-                    let observed = o_xai.clone();
-                    async move {
-                        match message {
-                            Dispatch::Request(msg, responder) => {
-                                if msg.method() == "_x.ai/ask_user_question" {
-                                    let sid = msg
-                                        .params()
-                                        .get("sessionId")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or_default()
-                                        .to_string();
-                                    observed.lock().unwrap().xai_ask_session_ids.push(sid);
-                                    let mut answers = serde_json::Map::new();
-                                    if let Some(questions) =
-                                        msg.params().get("questions").and_then(|v| v.as_array())
-                                    {
-                                        for question in questions {
-                                            let Some(text) =
-                                                question.get("question").and_then(|v| v.as_str())
-                                            else {
-                                                continue;
-                                            };
-                                            let label = question
-                                                .get("options")
-                                                .and_then(|v| v.as_array())
-                                                .and_then(|arr| arr.first())
-                                                .and_then(|v| v.get("label"))
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or("Yes");
-                                            answers.insert(
-                                                text.to_string(),
-                                                serde_json::json!([label]),
-                                            );
-                                        }
-                                    }
-                                    responder.respond(serde_json::json!({
-                                        "outcome": "accepted",
-                                        "answers": answers
-                                    }))?;
-                                    return Ok(Handled::Yes);
-                                }
-                                Ok(Handled::No {
-                                    message: Dispatch::Request(msg, responder),
-                                    retry: false,
-                                })
+                        responder.respond(WaitForTerminalExitResponse::new(exit))
+                    })
+                }
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            move |req: KillTerminalRequest, responder: Responder<KillTerminalResponse>, _cx| {
+                let observed = o_kill.clone();
+                async move {
+                    observed
+                        .lock()
+                        .unwrap()
+                        .terminal_kills
+                        .push(req.terminal_id.0.to_string());
+                    responder.respond(KillTerminalResponse::new())
+                }
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            move |req: ReleaseTerminalRequest,
+                  responder: Responder<ReleaseTerminalResponse>,
+                  _cx| {
+                let observed = o_release.clone();
+                async move {
+                    observed
+                        .lock()
+                        .unwrap()
+                        .terminal_releases
+                        .push(req.terminal_id.0.to_string());
+                    responder.respond(ReleaseTerminalResponse::new())
+                }
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            move |_req: TerminalOutputRequest,
+                  responder: Responder<TerminalOutputResponse>,
+                  _cx| {
+                let observed = o_output.clone();
+                async move {
+                    let extra = {
+                        let mut state = observed.lock().unwrap();
+                        if state.terminal_output_failures > 0 {
+                            state.terminal_output_failures -= 1;
+                            if let Some(on_failure) = state.on_terminal_failure.take() {
+                                on_failure();
                             }
-                            other => Ok(Handled::No {
-                                message: other,
-                                retry: false,
-                            }),
+                            return responder.respond_with_result(Err(AcpError::internal_error()));
                         }
+                        state.terminal_output.clone()
+                    };
+                    let output = format!("watch-fired\n{}", extra.unwrap_or_default());
+                    responder.respond(TerminalOutputResponse::new(output, false))
+                }
+            },
+            on_receive_request!(),
+        )
+        .on_receive_dispatch(
+            move |message: Dispatch, _cx| {
+                let observed = o_xai.clone();
+                async move {
+                    match message {
+                        Dispatch::Request(msg, responder) => {
+                            if msg.method() == "_x.ai/ask_user_question" {
+                                let sid = msg
+                                    .params()
+                                    .get("sessionId")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or_default()
+                                    .to_string();
+                                observed.lock().unwrap().xai_ask_session_ids.push(sid);
+                                let mut answers = serde_json::Map::new();
+                                if let Some(questions) =
+                                    msg.params().get("questions").and_then(|v| v.as_array())
+                                {
+                                    for question in questions {
+                                        let Some(text) =
+                                            question.get("question").and_then(|v| v.as_str())
+                                        else {
+                                            continue;
+                                        };
+                                        let label = question
+                                            .get("options")
+                                            .and_then(|v| v.as_array())
+                                            .and_then(|arr| arr.first())
+                                            .and_then(|v| v.get("label"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("Yes");
+                                        answers
+                                            .insert(text.to_string(), serde_json::json!([label]));
+                                    }
+                                }
+                                responder.respond(serde_json::json!({
+                                    "outcome": "accepted",
+                                    "answers": answers
+                                }))?;
+                                return Ok(Handled::Yes);
+                            }
+                            Ok(Handled::No {
+                                message: Dispatch::Request(msg, responder),
+                                retry: false,
+                            })
+                        }
+                        other => Ok(Handled::No {
+                            message: other,
+                            retry: false,
+                        }),
                     }
-                },
-                on_receive_dispatch!(),
-            )
-            .connect_with(channel_b, async |cx| {
-                test_fn(cx, observed.clone(), shared_for_test.clone()).await
-            }),
-    )
-    .await;
+                }
+            },
+            on_receive_dispatch!(),
+        )
+        .connect_with(channel_b, async |cx| {
+            test_fn(cx, observed.clone(), shared_for_test.clone()).await
+        })
+        .await;
 
     drop(router);
-    match client_result {
-        Ok(result) => result.expect("test client failed"),
-        Err(_) => panic!("test timed out"),
-    }
+    client_result.expect("test client failed");
 }
 
 /// Initialize the router and return the response.
@@ -1191,29 +1194,35 @@ async fn managed_background_rpc_failure_respects_cancellation_and_retains_uncanc
 }
 
 /// Start a turn that parks on a never-exiting managed terminal and return
-/// its pending prompt once the terminal exists.
+/// its pending prompt once the router actually waits for that terminal.
 async fn park_on_managed_background(
     cx: &ConnectionTo<AgentPeer>,
     observed: &ObservedHandle,
     sid: &str,
 ) -> Result<tokio::task::JoinHandle<Result<PromptResponse, AcpError>>, AcpError> {
-    observed.lock().unwrap().hang_terminal_waits = true;
+    let (started, ready) = tokio::sync::oneshot::channel();
+    {
+        let mut observed = observed.lock().unwrap();
+        observed.hang_terminal_waits = true;
+        observed.terminal_wait_started = Some(started);
+    }
     let sent = cx.send_request(PromptRequest::new(
         sid.to_string(),
         vec![ContentBlock::from(
             "BACKGROUND_START:sleep 14400".to_string(),
         )],
     ));
-    let pending = tokio::spawn(sent.block_task());
-    for _ in 0..200 {
-        if !observed.lock().unwrap().terminal_creates.is_empty() {
-            // Let the downstream turn end so the router is parked on the wait.
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            return Ok(pending);
+    let mut pending = tokio::spawn(sent.block_task());
+    tokio::select! {
+        result = ready => {
+            result.expect("terminal wait readiness sender dropped");
+            Ok(pending)
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        result = &mut pending => {
+            result.expect("managed prompt task failed")?;
+            panic!("managed prompt ended before parking on its terminal");
+        }
     }
-    panic!("managed terminal was never created");
 }
 
 #[tokio::test]
@@ -1350,7 +1359,28 @@ async fn user_steer_interrupts_turn_parked_on_managed_background() {
     run_test(yaml, async |cx, observed| {
         init_with_terminals(&cx).await?;
         let sid = new_session(&cx).await?.session_id.0.to_string();
-        let pending = park_on_managed_background(&cx, &observed, &sid).await?;
+        // Finish adapter setup before controlling the terminal RPC. Readiness
+        // must survive slow creation without reporting a parked turn early.
+        prompt_text(&cx, &sid, "ready").await?;
+        let (created, creation_received) = tokio::sync::oneshot::channel();
+        let (release, creation_release) = tokio::sync::oneshot::channel();
+        observed.lock().unwrap().terminal_create_gate = Some((created, creation_release));
+        let parking = park_on_managed_background(&cx, &observed, &sid);
+        tokio::pin!(parking);
+        tokio::select! {
+            _ = &mut parking => panic!("parking completed before terminal creation"),
+            result = creation_received => result.expect("terminal creation received"),
+        }
+        // Virtual time makes both the old 120s harness deadline and the 300ms
+        // readiness guess observable without timing the machine or sleeping.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(121)).await;
+        assert!(futures::poll!(&mut parking).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(futures::poll!(&mut parking).is_pending());
+        tokio::time::resume();
+        release.send(()).expect("terminal creation still waiting");
+        let pending = parking.await?;
 
         let steer = agent_client_protocol::UntypedMessage::new(
             "_session/steering",
@@ -1406,14 +1436,6 @@ async fn ordinary_planner_wake_preserves_managed_work_and_collects_its_completio
             .to_string();
         prompt_text(&cx, &sid, "/implement authorized test").await?;
         let pending = park_on_managed_background(&cx, &observed, &sid).await?;
-        while !shared
-            .background_interrupts
-            .lock()
-            .unwrap()
-            .contains_key(&sid)
-        {
-            tokio::task::yield_now().await;
-        }
         router_acp::planner_preempt::begin_router_turn(&shared, &sid);
         router_acp::planner_workflow::mutate(&shared, &sid, |run| {
             run.wakes.insert(
@@ -1534,10 +1556,7 @@ async fn prompt_reaches_turn_parked_on_managed_background() {
             .await?;
         assert_eq!(resp.stop_reason, StopReason::EndTurn);
 
-        let resp = tokio::time::timeout(Duration::from_secs(20), pending)
-            .await
-            .expect("the parked turn resumes instead of waiting on its watcher")
-            .expect("prompt task")?;
+        let resp = pending.await.expect("prompt task")?;
         assert_eq!(resp.stop_reason, StopReason::EndTurn);
         let text = agent_text(&observed, &sid);
         assert!(

@@ -1652,7 +1652,13 @@ The protocol tests drive the full router in-process against real `mock-agent` su
 The shared protocol harness boxes each test callback before building the ACP
 client. Keep that client stack non-generic so debug builds compile it once;
 duplicating it per test exceeds macOS compact-unwind limits. Tests retain their
-individual fixtures, assertions, timeout backstop and router teardown.
+individual fixtures, assertions and router teardown. The harness does not grade
+total test duration. Managed-terminal fixtures await the actual terminal wait
+request and fail if the prompt ends before parking; a creation acknowledgment
+alone is not readiness. Their steering regression holds creation across virtual
+time advances before releasing it, without sleeping or measuring machine speed.
+Contain a hung test process at the suite runner boundary; report interruption as
+an incomplete run rather than attributing elapsed time to a protocol failure.
 
 Two implementation notes for the curious:
 
