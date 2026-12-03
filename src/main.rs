@@ -1312,6 +1312,9 @@ async fn run() -> anyhow::Result<()> {
                         "planner_works",
                         serde_json::json!({
                             "session_id": session, "run_revision": revision, "selected_works": selected,
+                            "run_status": document.get("status"),
+                            "owner": document.get("owner"),
+                            "superseded_by": document.get("superseded_by"),
                         }),
                     )
                 }

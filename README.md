@@ -615,6 +615,11 @@ router-acp state-query --config ~/.config/router-acp/router.yaml v1 planner-work
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 parent-operations --session rtr-… --min-revision 42
 ```
 
+`planner-works` also returns `run_status`, `owner` and `superseded_by` from the
+same durable snapshot as the selected works. Recovery hosts must establish live
+custody before using these records to change worktrees; historical runs remain
+readable and do not authorize recovery.
+
 Every command prints one JSON object with `version: 1`, `command`, and `data`.
 `parent-operations` reads the current planner revision, release/observation identities and states, and
 parent tool receipts in one read-only snapshot. It includes calls updated since
