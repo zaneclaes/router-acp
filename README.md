@@ -836,6 +836,12 @@ and shutdown cancellations use the same receipt with their own causes. These rec
 contain no tool arguments or results and do not prove whether an interrupted action took
 effect. The handoff briefing carries its cancellation receipt and requires reconciliation
 of actual results and current custody before retrying failed calls.
+Managed terminal completion output and exit status are saved in the router journal
+before delivery. Hot handoffs include a standalone `transcript --kind
+managed_background_result --limit 20` lookup for those results; the filter applies
+before the limit, so streaming updates cannot hide a completed diagnostic. A failed
+journal write keeps the terminal owned for collection. Results remain historical
+evidence and do not establish current release readiness.
 
 Native `/compact` remains available through supporting adapters. This automatic
 mechanism uses a deterministic replacement because native compaction summarizes

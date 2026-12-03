@@ -1022,6 +1022,24 @@ async fn managed_background_tool_calls_upstream_terminal_without_delegation() {
                 && text.contains("watch-fired"),
             "router must resume the agent with terminal completion, got: {text}"
         );
+        // Recover through the standalone history command a successor receives,
+        // after the original adapter has already consumed the result. Filtering
+        // before limiting keeps newer streaming frames from hiding the result.
+        let recovered = std::process::Command::new(router_exe())
+            .args(["transcript", "--state"])
+            .arg(&state)
+            .args(["--session", &sid, "--kind", "managed_background_result", "--limit", "1"])
+            .output()
+            .unwrap();
+        assert!(recovered.status.success(), "{:?}", recovered);
+        let records: Vec<serde_json::Value> = String::from_utf8(recovered.stdout)
+            .unwrap().lines().filter_map(|line| line.trim().strip_prefix("detail: "))
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        let result = &records[0];
+        assert_eq!(result["terminal_id"], "managed-terminal-1");
+        assert_eq!(result["exit_status"]["exitCode"], 0);
+        assert_eq!(result["output"]["output"], "watch-fired\n");
+        assert_eq!(result["output"]["truncated"], false);
         assert_eq!(
             observed.lock().unwrap().terminal_creates,
             vec![(
@@ -17165,6 +17183,10 @@ async fn planner_handoff_backstop_preserves_live_worker_over_the_wire() {
         let seeded = wait_for_mock_prompt(&log, "Router-owned hot handoff").await;
         assert!(seeded.iter().any(|event| event.to_string().contains("resume note before the backstop")),
             "the replacement parent was not given the database resume note");
+        assert!(seeded.iter().filter_map(|event| event["text"].as_str()).any(|text|
+            text.contains(&sid) && text.contains("transcript --state")
+                && text.contains("--kind managed_background_result")),
+            "the successor needs a runnable lookup for results newer than its note");
         assert!(router_acp::planner_shutdown::progress(&shared, &sid).is_empty());
         std::fs::write(&release, "complete the original attempt").unwrap();
         Ok(())
