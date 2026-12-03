@@ -1317,7 +1317,10 @@ async fn resume_workers(shared: &Arc<Shared>, sid: &str, run: &PlannerRun, now: 
                     shared,
                     sid,
                     id,
-                    format!("{CONTINUE_PROMPT}\n\nStay within the assigned scope: {}", work.spec.scope),
+                    format!(
+                        "{CONTINUE_PROMPT}\n\nStay within the assigned scope: {}",
+                        work.spec.scope
+                    ),
                 )
                 .await
             }

@@ -1106,7 +1106,11 @@ async fn managed_background_rpc_failure_respects_cancellation_and_retains_uncanc
                         // Model cancellation delivered while the RPC is in
                         // flight, after the wait's early cancellation check.
                         assert!(
-                            shared.background_interrupts.lock().unwrap().contains_key(&sid)
+                            shared
+                                .background_interrupts
+                                .lock()
+                                .unwrap()
+                                .contains_key(&sid)
                         );
                         shared
                             .with_session(&sid, |session| session.cancelled = true)

@@ -344,7 +344,13 @@ mod tests {
         // Chordzy 2026-11-29: agy declines `_session/steering`; an interrupt inside the
         // operator's `/implement` turn must still cancel it rather than wait in the queue.
         assert!(interruptible_turn(true, false), "router-owned turn");
-        assert!(interruptible_turn(false, true), "the /implement command turn");
-        assert!(!interruptible_turn(false, false), "no parent turn in flight: deliver at the boundary");
+        assert!(
+            interruptible_turn(false, true),
+            "the /implement command turn"
+        );
+        assert!(
+            !interruptible_turn(false, false),
+            "no parent turn in flight: deliver at the boundary"
+        );
     }
 }

@@ -41,7 +41,9 @@ pub struct Checkpoint {
 /// Checkpoint evidence as a map, or as `[{"key": …, "value": …}]` entries normalized to that map (a key given
 /// twice is refused). Chordzy 2026-11-29: an antigravity (gemini-4-neon) parent cannot emit `:` inside an object key,
 /// so the host's `plan-complete:<work>` and `plan-proof:<work>:<key>` evidence was unsendable as a map.
-fn evidence_entries<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error> {
+fn evidence_entries<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, String>, D::Error> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Entry {
@@ -60,7 +62,10 @@ fn evidence_entries<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
             let mut map = BTreeMap::new();
             for entry in entries {
                 if map.contains_key(&entry.key) {
-                    return Err(serde::de::Error::custom(format!("evidence key `{}` is given twice", entry.key)));
+                    return Err(serde::de::Error::custom(format!(
+                        "evidence key `{}` is given twice",
+                        entry.key
+                    )));
                 }
                 map.insert(entry.key, entry.value);
             }
@@ -675,7 +680,10 @@ mod evidence_form_tests {
             "stage": "selected", "revision": sha,
             "evidence": [{"key": "selection", "value": "a"}, {"key": "selection", "value": "b"}]
         }));
-        assert!(repeated.is_err(), "a repeated evidence key must not silently overwrite");
+        assert!(
+            repeated.is_err(),
+            "a repeated evidence key must not silently overwrite"
+        );
         let malformed = serde_json::from_value::<Checkpoint>(serde_json::json!({
             "stage": "selected", "revision": sha, "evidence": [{"key": "selection"}]
         }));
