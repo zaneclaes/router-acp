@@ -288,6 +288,26 @@ where
         std::sync::Arc<router_acp::session::Shared>,
     ) -> Result<(), AcpError>,
 {
+    run_test_client(
+        cfg_yaml,
+        Box::new(move |cx, observed, shared| Box::pin(test_fn(cx, observed, shared))),
+    )
+    .await;
+}
+
+type TestCallback<'a> = Box<
+    dyn FnOnce(
+            ConnectionTo<AgentPeer>,
+            ObservedHandle,
+            Arc<Shared>,
+        ) -> futures::future::LocalBoxFuture<'a, Result<(), AcpError>>
+        + 'a,
+>;
+
+// Keep the ACP handler stack outside the generic wrapper. Otherwise every test
+// closure generates another copy of the client and its unwind tables, exceeding
+// the macOS linker's compact-unwind limit even with debug symbols disabled.
+async fn run_test_client(cfg_yaml: String, test_fn: TestCallback<'_>) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

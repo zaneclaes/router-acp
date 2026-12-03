@@ -1649,6 +1649,11 @@ cargo run --bin mock-agent # scripted ACP downstream used by the tests
 
 The protocol tests drive the full router in-process against real `mock-agent` subprocesses: lazy pinning, model verification (including silent no-op detection), namespaced auth, capability filtering, fallback chains, crash handling, cancellation, delegation (including the 5-bug acceptance scenario with bounded concurrency and no recursive delegate injection), and the lifecycle roundtrip.
 
+The shared protocol harness boxes each test callback before building the ACP
+client. Keep that client stack non-generic so debug builds compile it once;
+duplicating it per test exceeds macOS compact-unwind limits. Tests retain their
+individual fixtures, assertions, timeout backstop and router teardown.
+
 Two implementation notes for the curious:
 
 - The router is a terminal ACP agent upstream plus N downstream ACP client connections — deliberately not the linear proxy-chain/conductor role.
