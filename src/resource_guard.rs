@@ -113,7 +113,13 @@ impl Tree {
     fn stop(&mut self, excluded: i32) {
         // Freeze before killing so a live launcher cannot keep replacing children during cleanup.
         for _ in 0..3 {
-            if let Ok(rows) = native::processes() {
+            let required = self
+                .0
+                .keys()
+                .chain(self.1.keys())
+                .copied()
+                .collect::<Vec<_>>();
+            if let Ok(rows) = native::processes(&required) {
                 self.refresh(&rows, excluded);
             }
             self.signal(libc::SIGSTOP);
@@ -295,7 +301,7 @@ fn watch(
 // installed runners have no environment variable or command for fake telemetry.
 trait WatchIo {
     fn resources(&mut self) -> io::Result<Resources>;
-    fn processes(&mut self) -> io::Result<BTreeMap<i32, Process>>;
+    fn processes(&mut self, required: &[i32]) -> io::Result<BTreeMap<i32, Process>>;
     fn footprint(&mut self, process: &Process) -> io::Result<u64>;
     fn control_closed(&mut self) -> io::Result<bool>;
     fn ready(&mut self) -> io::Result<()>;
@@ -311,8 +317,8 @@ impl WatchIo for NativeWatch {
     fn resources(&mut self) -> io::Result<Resources> {
         native::resources(&self.disks)
     }
-    fn processes(&mut self) -> io::Result<BTreeMap<i32, Process>> {
-        native::processes()
+    fn processes(&mut self, required: &[i32]) -> io::Result<BTreeMap<i32, Process>> {
+        native::processes(required)
     }
     fn footprint(&mut self, process: &Process) -> io::Result<u64> {
         native::footprint(process)
@@ -362,7 +368,18 @@ fn watch_with(
     host.ready()?;
     loop {
         let sample = (|| -> io::Result<_> {
-            let rows = host.processes()?;
+            // An unavailable tracked identity must not erase ownership or look like exit.
+            // Include retained group leaders even after their original process exits.
+            let required = entire
+                .0
+                .keys()
+                .chain(entire.1.keys())
+                .chain(owned.0.keys())
+                .chain(owned.1.keys())
+                .copied()
+                .chain([owner_pid, root_pid, parent_pid])
+                .collect::<Vec<_>>();
+            let rows = host.processes(&required)?;
             entire.refresh(&rows, me);
             owned.refresh(&rows, me);
             if entire.recursive_launch() {
@@ -424,6 +441,48 @@ mod native {
     use super::*;
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
+
+    fn disappeared(error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+    }
+
+    // The list is not an identity read. Recheck tracked PIDs even if omitted by
+    // enumeration; only a confirmed exit or birth change can retire ownership.
+    pub(super) fn sample_processes(
+        pids: impl IntoIterator<Item = i32>,
+        required: &[i32],
+        mut read: impl FnMut(i32) -> io::Result<Process>,
+    ) -> io::Result<BTreeMap<i32, Process>> {
+        let pids = pids
+            .into_iter()
+            .chain(required.iter().copied())
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut rows = BTreeMap::new();
+        for pid in pids {
+            match read(pid) {
+                Ok(row) => {
+                    rows.insert(pid, row);
+                }
+                Err(error) if required.contains(&pid) && !disappeared(&error) => return Err(error),
+                // Unreadable unrelated processes cannot establish ownership.
+                Err(_) => {}
+            }
+        }
+        Ok(rows)
+    }
+
+    fn verified_footprint(
+        expected: &Process,
+        sample: io::Result<u64>,
+        identity: io::Result<Process>,
+    ) -> io::Result<u64> {
+        match identity {
+            Ok(now) if now.birth == expected.birth => sample,
+            Ok(_) => Ok(0),
+            Err(error) if disappeared(&error) => Ok(0),
+            Err(error) => Err(error),
+        }
+    }
 
     #[allow(clippy::unnecessary_cast)] // libc's statvfs field widths differ across Unix targets.
     fn disk(path: &Path) -> io::Result<u64> {
@@ -540,7 +599,7 @@ mod native {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn processes() -> io::Result<BTreeMap<i32, Process>> {
+    pub fn processes(required: &[i32]) -> io::Result<BTreeMap<i32, Process>> {
         let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
         if count <= 0 {
             return Err(io::Error::other("process list unavailable"));
@@ -559,24 +618,20 @@ mod native {
             }
             pids.resize(pids.len() * 2, 0);
         }
-        Ok(pids
-            .into_iter()
-            .filter_map(|pid| process(pid).ok().map(|p| (pid, p)))
-            .collect())
+        sample_processes(pids, required, process)
     }
 
     #[cfg(target_os = "macos")]
     pub fn footprint(p: &Process) -> io::Result<u64> {
         // rusage_info_v0 from sys/resource.h: UUID then 10 u64 counters.
         let mut usage = [0u64; 12];
-        if unsafe { libc::proc_pid_rusage(p.pid, 0, usage.as_mut_ptr().cast()) } != 0 {
-            return if process(p.pid).is_ok_and(|now| now.birth == p.birth) {
-                Err(io::Error::other("live process footprint unavailable"))
-            } else {
-                Ok(0)
-            };
-        }
-        Ok(usage[9].max(usage[8])) // phys_footprint includes compressed pages; RSS is only a lower bound.
+        let sample = if unsafe { libc::proc_pid_rusage(p.pid, 0, usage.as_mut_ptr().cast()) } != 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            // phys_footprint includes compressed pages; RSS is only a lower bound.
+            Ok(usage[9].max(usage[8]))
+        };
+        verified_footprint(p, sample, process(p.pid))
     }
 
     #[cfg(target_os = "macos")]
@@ -644,17 +699,15 @@ mod native {
     }
 
     #[cfg(target_os = "linux")]
-    pub fn processes() -> io::Result<BTreeMap<i32, Process>> {
-        let mut rows = BTreeMap::new();
+    pub fn processes(required: &[i32]) -> io::Result<BTreeMap<i32, Process>> {
+        let mut pids = Vec::new();
         for entry in std::fs::read_dir("/proc")? {
             let entry = entry?;
             if let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) {
-                if let Ok(p) = process(pid) {
-                    rows.insert(pid, p);
-                }
+                pids.push(pid);
             }
         }
-        Ok(rows)
+        sample_processes(pids, required, process)
     }
 
     #[cfg(target_os = "linux")]
@@ -671,15 +724,9 @@ mod native {
 
     #[cfg(target_os = "linux")]
     pub fn footprint(p: &Process) -> io::Result<u64> {
-        match std::fs::read_to_string(format!("/proc/{}/status", p.pid)) {
-            Ok(text) => match (kb(&text, "VmRSS:"), kb(&text, "VmSwap:")) {
-                (Ok(rss), Ok(swap)) => Ok(rss.saturating_add(swap)),
-                _ if !process(p.pid).is_ok_and(|now| now.birth == p.birth) => Ok(0),
-                _ => Err(io::Error::other("live process memory counters unavailable")),
-            },
-            Err(_) if !process(p.pid).is_ok_and(|now| now.birth == p.birth) => Ok(0),
-            Err(e) => Err(e),
-        }
+        let sample = std::fs::read_to_string(format!("/proc/{}/status", p.pid))
+            .and_then(|text| Ok(kb(&text, "VmRSS:")?.saturating_add(kb(&text, "VmSwap:")?)));
+        verified_footprint(p, sample, process(p.pid))
     }
 
     #[cfg(target_os = "linux")]
@@ -702,6 +749,54 @@ mod native {
     #[cfg(test)]
     mod memory_tests {
         use super::*;
+
+        #[test]
+        fn footprint_requires_a_known_identity_even_when_counters_succeed() {
+            let expected = Process {
+                pid: 10,
+                parent: 1,
+                group: 10,
+                birth: 100,
+            };
+            for counters_available in [false, true] {
+                let sample = || {
+                    if counters_available {
+                        Ok(GIB)
+                    } else {
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    }
+                };
+                for error in [io::ErrorKind::PermissionDenied, io::ErrorKind::InvalidData] {
+                    assert_eq!(
+                        verified_footprint(&expected, sample(), Err(error.into()))
+                            .unwrap_err()
+                            .kind(),
+                        error
+                    );
+                }
+                for gone in [
+                    io::Error::from(io::ErrorKind::NotFound),
+                    io::Error::from_raw_os_error(libc::ESRCH),
+                ] {
+                    assert_eq!(
+                        verified_footprint(&expected, sample(), Err(gone)).unwrap(),
+                        0
+                    );
+                }
+                let mut reused = expected.clone();
+                reused.birth += 1;
+                assert_eq!(
+                    verified_footprint(&expected, sample(), Ok(reused)).unwrap(),
+                    0
+                );
+                let current = verified_footprint(&expected, sample(), Ok(expected.clone()));
+                if counters_available {
+                    assert_eq!(current.unwrap(), GIB);
+                } else {
+                    assert_eq!(current.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+                }
+            }
+        }
 
         #[test]
         fn denied_memory_metric_reports_which_probe_failed_and_why() {
@@ -863,7 +958,10 @@ mod tests {
     #[ignore = "host capability smoke: requires native process/memory/disk telemetry; run explicitly for activation"]
     fn host_native_sampling_is_available_and_footprint_nonzero() {
         let me = native::process(std::process::id() as i32).unwrap();
-        assert_eq!(native::processes().unwrap().get(&me.pid), Some(&me));
+        assert_eq!(
+            native::processes(&[me.pid]).unwrap().get(&me.pid),
+            Some(&me)
+        );
         assert!(native::footprint(&me).unwrap() > 0);
         let r = native::resources(&[std::env::current_dir().unwrap()]).unwrap();
         assert!(r.total > 0 && r.disk > 0);
@@ -898,8 +996,8 @@ mod tests {
         fn resources(&mut self) -> io::Result<Resources> {
             self.native.resources()
         }
-        fn processes(&mut self) -> io::Result<BTreeMap<i32, Process>> {
-            let rows = self.native.processes()?;
+        fn processes(&mut self, required: &[i32]) -> io::Result<BTreeMap<i32, Process>> {
+            let rows = self.native.processes(required)?;
             if !self.owner_killed {
                 for process in &self.descendants {
                     assert_eq!(
@@ -1057,6 +1155,7 @@ mod tests {
         pauses: usize,
         stopped: Vec<(Vec<i32>, i32)>,
         parent_exited: bool,
+        per_pid_error: Option<(i32, io::ErrorKind)>,
     }
 
     impl Fixture {
@@ -1069,6 +1168,7 @@ mod tests {
                 pauses: 0,
                 stopped: vec![],
                 parent_exited: false,
+                per_pid_error: None,
             }
         }
 
@@ -1087,7 +1187,7 @@ mod tests {
                 .expect("unexpected resource sample")
         }
 
-        fn processes(&mut self) -> io::Result<BTreeMap<i32, Process>> {
+        fn processes(&mut self, required: &[i32]) -> io::Result<BTreeMap<i32, Process>> {
             self.rounds += 1;
             // A changed loop must fail deterministically rather than hang the test.
             assert!(self.rounds <= 2, "watchdog ignored the terminal event");
@@ -1104,7 +1204,21 @@ mod tests {
             if self.parent_exited {
                 rows.remove(&1);
             }
-            Ok(rows)
+            // Use the same per-PID collection boundary as both native platforms.
+            // Omit the failed PID from enumeration too, to exercise tracked rereads.
+            let failed = self.per_pid_error.filter(|_| self.rounds == 2);
+            let pids = rows
+                .keys()
+                .copied()
+                .filter(|pid| !required.contains(pid) || failed.is_none_or(|(bad, _)| bad != *pid));
+            native::sample_processes(pids, required, |pid| {
+                if let Some((_, error)) = failed.filter(|(bad, _)| *bad == pid) {
+                    return Err(error.into());
+                }
+                rows.get(&pid)
+                    .cloned()
+                    .ok_or_else(|| io::ErrorKind::NotFound.into())
+            })
         }
 
         fn footprint(&mut self, _: &Process) -> io::Result<u64> {
@@ -1207,5 +1321,34 @@ mod tests {
         assert!(host.ready);
         assert_eq!(host.stopped, [(vec![10, 11], 99)]);
         assert_eq!(host.pauses, 0);
+    }
+
+    #[test]
+    fn denied_native_identity_preserves_the_tracked_tree_for_cleanup() {
+        // Parent, owner/root, and a child discovered on the first healthy sample.
+        for pid in [1, 10, 11] {
+            let mut host = Fixture::new();
+            host.per_pid_error = Some((pid, io::ErrorKind::PermissionDenied));
+            assert_eq!(
+                host.run().unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            assert_eq!(host.pauses, 1);
+            assert_eq!(host.stopped, [(vec![10, 11], 99)]);
+        }
+    }
+
+    #[test]
+    fn native_exit_and_inaccessible_unrelated_process_allow_normal_cleanup() {
+        for (pid, error, stopped) in [
+            (11, io::ErrorKind::NotFound, vec![]),
+            (20, io::ErrorKind::PermissionDenied, vec![11]),
+        ] {
+            let mut host = Fixture::new();
+            host.per_pid_error = Some((pid, error));
+            host.run().unwrap();
+            assert_eq!(host.pauses, 1);
+            assert_eq!(host.stopped, [(stopped, 10)]);
+        }
     }
 }

@@ -155,7 +155,12 @@ swap and free space on the working, startup and temporary filesystems. Keep at
 least 8GiB memory headroom and 10GiB free disk; warning memory pressure, swap above
 8GiB, or tree footprint above physical RAM minus headroom stops the owned tree.
 macOS accounting includes compressed memory; Linux includes resident and swapped
-memory. Unknown telemetry fails closed. Available memory uses `memorystatus_get_level`,
+memory. Unknown telemetry fails closed. Tracked processes, retained group leaders and
+the launcher's identity are reread even when absent from a process listing; denied
+reads preserve the tracked tree for cleanup instead of reporting an exit. Unreadable
+unrelated processes do not block a sample. Footprint becomes zero only after confirmed
+disappearance or PID reuse; failed identity reads remain unavailable telemetry.
+Available memory uses `memorystatus_get_level`,
 the same percentage read by Apple's `memory_pressure`; the private sysctl alias is
 not required. Pressure, swap and all resource floors remain independently enforced.
 Failures identify the fixed read-only API or kernel metric and either
