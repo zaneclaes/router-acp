@@ -238,14 +238,21 @@ pub(crate) fn login_key(agent: &AgentConfig) -> Option<String> {
         }
         "grok" => {
             let auth = read_json(&dir.join("auth.json"))?;
-            // Grok keys a current login by issuer and principal id.
+            // Grok keys a current login by issuer and principal id. A team
+            // principal is shared by every member of the team, so the
+            // signed-in user tells one member's login from another's.
+            let login = crate::credentials::grok_auth(&auth);
             let subject = crate::credentials::grok_principal(&auth).or_else(|| {
-                crate::credentials::grok_auth(&auth)?
+                login?
                     .get("email")
                     .and_then(Value::as_str)
                     .map(str::to_string)
             })?;
-            vec![subject]
+            let user = login
+                .and_then(|l| l.get("user_id"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            vec![subject, user.into()]
         }
         "gemini" => {
             let token = read_json(&dir.join("antigravity-cli/antigravity-oauth-token"))?;
@@ -3467,6 +3474,33 @@ agents:
             Some(first.as_str()),
             "another xAI user with the same email is another account"
         );
+
+        // One team principal is shared by its members: each user is a login.
+        let team = |dir: &Path, user: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(
+                dir.join("auth.json"),
+                serde_json::json!({"https://auth.x.ai::team-1": {
+                    "key": "synthetic-access", "refresh_token": "r",
+                    "create_time": "2026-11-01T00:00:00Z",
+                    "principal_type": "Team", "user_id": user,
+                    "email": format!("{user}@example.test")
+                }})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let (t1, t2, t3) = (home.join("t1"), home.join("t2"), home.join("t3"));
+        team(&t1, "user-1");
+        team(&t2, "user-2");
+        team(&t3, "user-1");
+        let member = key("grok@t1", &t1).unwrap();
+        assert_ne!(
+            key("grok@t2", &t2).as_deref(),
+            Some(member.as_str()),
+            "two members of one xAI team are two accounts"
+        );
+        assert_eq!(key("grok@t3", &t3).as_deref(), Some(member.as_str()));
 
         // A legacy login carries no principal: its email is the identity.
         let legacy = home.join("legacy");

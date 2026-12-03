@@ -1643,7 +1643,10 @@ async fn begin_planner_attempt(
         },
     );
     args.classification_text = Some(args.task.clone());
-    args.task = format!("{instructions}\n\nHere's what I'd like you to work on.\n\n{}", args.task);
+    args.task = format!(
+        "{instructions}\n\nHere's what I'd like you to work on.\n\n{}",
+        args.task
+    );
     args.planner_identity = Some(identity.clone());
     args.planner_workspace = Some(workspace.path);
     args.planner_environment = workspace.environment;

@@ -155,7 +155,11 @@ swap and free space on the working, startup and temporary filesystems. Keep at
 least 8GiB memory headroom and 10GiB free disk; warning memory pressure, swap above
 8GiB, or tree footprint above physical RAM minus headroom stops the owned tree.
 macOS accounting includes compressed memory; Linux includes resident and swapped
-memory. Unknown telemetry fails closed. Tracked processes, retained group leaders and
+memory. Unknown telemetry fails closed. During an active run, a permission-denied
+sample is retried once at the next 250ms interval to allow short setuid transitions
+such as macOS `ps`. The guard retains ownership, reports the denied sample, and
+requires fresh complete telemetry; a second denied sample stops the tree. Other
+errors and unavailable startup telemetry stop immediately. Tracked processes, retained group leaders and
 the launcher's identity are reread even when absent from a process listing; denied
 reads preserve the tracked tree for cleanup instead of reporting an exit. Unreadable
 unrelated processes do not block a sample. Footprint becomes zero only after confirmed
@@ -167,7 +171,16 @@ Failures identify the fixed read-only API or kernel metric and either
 `category=syscall` with its numeric errno or
 `category=size-mismatch` with expected and returned byte counts. The watchdog
 preserves those details both before launch and during sampling. Diagnostics contain
-resource counters, never command arguments or credentials. Source/worktrees are
+resource counters, never command arguments or credentials. Process identity,
+footprint, process enumeration, control and disk failures also identify a fixed
+`phase`, native `operation`, process `role`, error category and numeric errno
+when available. Required identities distinguish the launcher, owner/root,
+tracked descendants and retained group leaders; footprint diagnostics distinguish
+counter reads from identity rechecks. Custom error messages are excluded.
+On macOS, a denied identity read also retains its PID and byte count, plus numeric
+status, flags and user IDs from a diagnostic short BSD read when available. That
+second read never substitutes for the required birth identity or changes enforcement.
+Source/worktrees are
 never deleted.
 An ancestry chain of 32 processes also stops the tree before a recursive launcher
 can exhaust the host. This backstop covers legacy tools without their own call guard.
@@ -420,6 +433,14 @@ A saved account pin also yields when its included plan is exhausted and paid usa
 ### Token limits, outages, and failover
 
 The router degrades gracefully when seats run dry or adapters fall over, and it always tells the user what happened.
+
+Antigravity's complete native `Individual quota reached` warning is also recognized
+when it arrives as assistant text inside a still-running prompt. The router cancels
+that downstream turn, cordons its account until the reported reset, and continues
+through the normal eligible pool with saved progress. With no eligible seat it
+publishes the existing cancellable usage-cap wait; it does not repeatedly send to
+the exhausted account. Quoted diagnostics and ordinary quota discussion remain
+assistant text.
 
 - **Token/usage limits cordon the agent until reset.** When a downstream reports a rate/usage limit, the router parses the reset time out of the error — Claude Code's `usage limit reached|<epoch>`, Codex's `try again in 2 hours 30 minutes`, `retry-after: 120`, `resets_in_seconds`, epoch and ISO-8601 timestamps are all understood and unit-tested (`src/limits.rs`). The agent is cordoned off from routing until that reset (or `headroom.cordon_default_secs` when no time was reported), and later routing disclosures include the cordon and its remaining time.
 - **Auth-aware availability.** A provider still advertises models from a static manifest when its account cannot serve work. The router tracks authentication per account as authenticated, unauthenticated, or unknown. Unknown fails open. A probe result, a 401 alone, a timeout, a parse error, or a network failure cannot prove logout. The first authentication rejection requests repair. The router uses a per-credential OS lock only while login, automatic repair, or removal changes that credential. It never holds the lock during a session or turn. Concurrent waiters re-read and reuse the completed repair result. Credential generation and router epoch guard every completion. Only a definitive refresh rejection for the current generation durably marks an account unauthenticated. A stale failure or success cannot alter a newer credential. Native adapters get private access-only runtime stores, so adapter refreshers cannot write canonical credentials. Different accounts remain eligible for concurrent sessions.
@@ -815,6 +836,12 @@ and shutdown cancellations use the same receipt with their own causes. These rec
 contain no tool arguments or results and do not prove whether an interrupted action took
 effect. The handoff briefing carries its cancellation receipt and requires reconciliation
 of actual results and current custody before retrying failed calls.
+Managed terminal completion output and exit status are saved in the router journal
+before delivery. Hot handoffs include a standalone `transcript --kind
+managed_background_result --limit 20` lookup for those results; the filter applies
+before the limit, so streaming updates cannot hide a completed diagnostic. A failed
+journal write keeps the terminal owned for collection. Results remain historical
+evidence and do not establish current release readiness.
 
 Native `/compact` remains available through supporting adapters. This automatic
 mechanism uses a deterministic replacement because native compaction summarizes
@@ -1635,6 +1662,17 @@ cargo run --bin mock-agent # scripted ACP downstream used by the tests
 ```
 
 The protocol tests drive the full router in-process against real `mock-agent` subprocesses: lazy pinning, model verification (including silent no-op detection), namespaced auth, capability filtering, fallback chains, crash handling, cancellation, delegation (including the 5-bug acceptance scenario with bounded concurrency and no recursive delegate injection), and the lifecycle roundtrip.
+
+The shared protocol harness boxes each test callback before building the ACP
+client. Keep that client stack non-generic so debug builds compile it once;
+duplicating it per test exceeds macOS compact-unwind limits. Tests retain their
+individual fixtures, assertions and router teardown. The harness does not grade
+total test duration. Managed-terminal fixtures await the actual terminal wait
+request and fail if the prompt ends before parking; a creation acknowledgment
+alone is not readiness. Their steering regression holds creation across virtual
+time advances before releasing it, without sleeping or measuring machine speed.
+Contain a hung test process at the suite runner boundary; report interruption as
+an incomplete run rather than attributing elapsed time to a protocol failure.
 
 Two implementation notes for the curious:
 

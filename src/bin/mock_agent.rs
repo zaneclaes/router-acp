@@ -1214,6 +1214,20 @@ async fn run_prompt(
         // Fully consume the response before the ACP completion, as an adapter does.
         let _ = response.bytes().await.unwrap();
     }
+    if let Ok(notice) = std::env::var("MOCK_STREAM_UNTIL_CANCEL") {
+        let _ = cx.send_notification(chunk(&session_id, notice));
+        while !mock
+            .state
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&session_id)
+            .is_some_and(|s| s.cancelled)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        return responder.respond(PromptResponse::new(StopReason::Cancelled));
+    }
     finish_prompt(&text, model, session_id, reply, &cx, responder)
 }
 

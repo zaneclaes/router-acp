@@ -88,6 +88,21 @@ pub fn response_is_model_capacity(text: &str) -> bool {
         .eq_ignore_ascii_case("Selected model is at capacity. Please try a different model")
 }
 
+/// Antigravity reports a hard account quota as an assistant chunk while its
+/// prompt keeps retrying. Match only the complete native warning, never a
+/// substring in an answer discussing quotas or quoting a diagnostic.
+pub fn response_is_quota_notice(text: &str) -> bool {
+    static NOTICE: OnceLock<Regex> = OnceLock::new();
+    NOTICE
+        .get_or_init(|| {
+            Regex::new(
+                r"^⚠\s*Individual quota reached\. Please upgrade your subscription to increase your limits\. Resets in (?:\d+h)?(?:\d+m)?\d+s\.$",
+            )
+            .unwrap()
+        })
+        .is_match(text.trim())
+}
+
 /// A native Codex transport failure can arrive as ordinary assistant text,
 /// even after useful text and tools. Require the matching HTTP failure from
 /// this exact turn, so quoting an old error in a successful answer cannot
@@ -430,6 +445,28 @@ mod tests {
 
     fn at(now_epoch: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(now_epoch)
+    }
+
+    #[test]
+    fn native_quota_warning_is_exact_and_keeps_its_reset() {
+        let notice = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 113h42m44s.";
+        assert!(response_is_quota_notice(&format!("\n{notice}\n\n")));
+        assert_eq!(
+            classify_failure(&AcpError::internal_error().data(notice)),
+            FailureClass::RateLimited {
+                retry_after: Some(Duration::from_secs(409_364)),
+                spend_scoped: false,
+            }
+        );
+        for ordinary in [
+            format!("The provider reported: {notice}"),
+            format!("```\n{notice}\n```"),
+            format!("> {notice}"),
+            format!("{notice}\nThe retry succeeded."),
+            "Quota retries now recover successfully.".into(),
+        ] {
+            assert!(!response_is_quota_notice(&ordinary));
+        }
     }
 
     #[test]

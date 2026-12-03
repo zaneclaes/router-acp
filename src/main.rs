@@ -246,6 +246,10 @@ enum Command {
         /// Max log entries to include (default: effectively unbounded).
         #[arg(long, default_value_t = 100_000)]
         limit: usize,
+        /// Select one record kind before applying the limit (for example,
+        /// managed_background_result to recover completed terminal diagnostics).
+        #[arg(long)]
+        kind: Option<String>,
     },
     /// Print the state DB's size facts (file, WAL, free pages, auto_vacuum,
     /// last maintenance tick) as JSON. Read-only; no row counts.
@@ -976,6 +980,7 @@ async fn run() -> anyhow::Result<()> {
             state,
             session,
             limit,
+            kind,
         } => {
             // No `--config` here by design (see the subcommand's doc comment):
             // this must run standalone from a bare state-file path, without a
@@ -994,7 +999,8 @@ async fn run() -> anyhow::Result<()> {
                     anyhow::anyhow!("cannot open router state {} read-only: {e}", path.display())
                 })?;
             let file = state.file_for(&session);
-            let entries = match state.try_log_for(&session, limit.max(1), &[]) {
+            let kinds: Vec<&str> = kind.as_deref().into_iter().collect();
+            let entries = match state.try_log_for(&session, limit.max(1), &kinds) {
                 Ok(Some(entries)) => entries,
                 Ok(None) => anyhow::bail!(
                     "no state file for session {session}: {} does not exist (wrong --state \
@@ -1006,11 +1012,15 @@ async fn run() -> anyhow::Result<()> {
                 }
             };
             if entries.is_empty() {
-                println!(
+                if let Some(kind) = kind {
+                    println!("no {kind} records for session {session} in {}", path.display());
+                } else {
+                    println!(
                     "no log entries for session {session} in {} (wrong --state path, or the \
                      session was pruned/never existed)",
                     path.display()
-                );
+                    );
+                }
                 return Ok(());
             }
             println!(

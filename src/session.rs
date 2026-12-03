@@ -283,6 +283,8 @@ pub struct RouterSession {
     pub turn_saw_output: bool,
     /// Accumulated agent text this turn, for token estimation + logging.
     pub turn_output: String,
+    /// A native hard-quota warning streamed while the adapter is retrying.
+    pub turn_quota_notice: Option<String>,
     /// Start of the last nonempty assistant chunk, before transcript framing.
     pub turn_last_text_start: usize,
     pub delegates: Vec<DelegateHandle>,
@@ -531,6 +533,7 @@ impl RouterSession {
             run_label: None,
             turn_saw_output: false,
             turn_output: String::new(),
+            turn_quota_notice: None,
             turn_last_text_start: 0,
             delegates: Vec::new(),
             pinned_quality: 0.0,
@@ -642,6 +645,7 @@ impl RouterSession {
             run_label: None,
             turn_saw_output: false,
             turn_output: String::new(),
+            turn_quota_notice: None,
             turn_last_text_start: 0,
             delegates: Vec::new(),
             pinned_quality: 0.0,
@@ -3044,6 +3048,13 @@ pub fn handle_downstream_dispatch(
                 // releases it unchanged before the next text.
                 if relay::is_agent_text_chunk(&fwd) {
                     let text = agent_chunk_text(msg.params()).unwrap_or_default();
+                    if crate::limits::response_is_quota_notice(&text) {
+                        shared.with_session(&router_sid, |s| {
+                            s.turn_quota_notice.get_or_insert(text);
+                        });
+                        log_downstream_event(shared, &router_sid, msg.params());
+                        return Ok(Handled::Yes);
+                    }
                     if crate::limits::is_transport_error_start(&text) {
                         shared.with_session(&router_sid, |s| {
                             s.turn_last_text_start = s.turn_output.len();
@@ -6712,13 +6723,27 @@ async fn send_primary_prompt(
     let reply = sent.block_task();
     tokio::pin!(reply);
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
+    let quota_error = || {
+        shared
+            .with_session(router_sid, |s| s.turn_quota_notice.take())
+            .flatten()
+            .map(|notice| AcpError::internal_error().data(notice))
+    };
     loop {
         tokio::select! {
-            result = &mut reply => return (result, None),
+            result = &mut reply => {
+                // A native warning can also be followed immediately by a
+                // successful prompt response. It is still a quota failure.
+                return (quota_error().map_or(result, Err), None);
+            },
             _ = tick.tick() => {
                 if cancellation.as_ref().is_some_and(RequestCancellation::is_cancelled) || shared.with_session(router_sid, |s| s.cancelled).unwrap_or(true) {
                     let _ = conn.send_notification(CancelNotification::new(down_sid.clone()));
                     return (Ok(PromptResponse::new(StopReason::Cancelled)), None);
+                }
+                if let Some(error) = quota_error() {
+                    let _ = conn.send_notification(CancelNotification::new(down_sid.clone()));
+                    return (Err(error), None);
                 }
                 // The adapter closed this turn's last cycle under an
                 // autonomous origin and went quiet: it filed our result away
@@ -6834,6 +6859,7 @@ async fn wait_for_managed_backgrounds(
         for terminal_id in &terminal_ids {
             let upstream = &upstream;
             let cancellation = &cancellation;
+            let wait_id = &wait_id;
             pending.push(async move {
             let mut request = upstream.send_request(WaitForTerminalExitRequest::new(
                 router_sid.to_string(),
@@ -6850,6 +6876,26 @@ async fn wait_for_managed_backgrounds(
                 ))
                 .block_task()
                 .await?;
+            // The completion is a router-authored prompt, not a downstream
+            // tool update. Persist the observed result before releasing its
+            // custody: a fresh parent otherwise sees only the start receipt.
+            // A failed write follows the RPC-error path and retains the terminal.
+            shared.state.lock().unwrap().log_checked(
+                router_sid,
+                &crate::state::LogEntry {
+                    kind: "managed_background_result".into(),
+                    role: "tool".into(),
+                    summary: format!("Managed terminal {terminal_id} completed"),
+                    detail: Some(serde_json::json!({
+                        "terminal_id": terminal_id,
+                        "wait_id": wait_id,
+                        "exit_status": exited.exit_status,
+                        "output": output,
+                    })),
+                    ..Default::default()
+                },
+            ).map_err(|error| AcpError::internal_error()
+                .data(format!("cannot save managed terminal result: {error}")))?;
             let status = exited
                 .exit_status
                 .exit_code
@@ -7388,6 +7434,7 @@ async fn run_primary_turn_inner(
         shared.with_session(&router_sid, |s| {
             s.turn_saw_output = false;
             s.turn_output.clear();
+            s.turn_quota_notice = None;
             s.turn_last_text_start = 0;
             s.turn_reads = 0;
             s.turn_side_effect = false;

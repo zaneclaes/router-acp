@@ -377,7 +377,7 @@ mod tests {
     use agent_client_protocol::{Client as ClientPeer, UntypedRole};
 
     #[test]
-    fn missing_program_reads_this_machine_and_the_adapters_path() {
+    fn missing_program_checks_explicit_paths_and_the_adapters_path() {
         let transport = |command: &str, env: Vec<(String, String)>| ProcessTransport {
             name: "x".into(),
             command: command.into(),
@@ -385,28 +385,50 @@ mod tests {
             env,
             scrub_auth_env: false,
         };
-        assert_eq!(transport("/bin/sh", Vec::new()).missing_program(), None);
-        assert_eq!(transport("sh", Vec::new()).missing_program(), None);
-        assert_eq!(
-            transport("router-acp-test-absent-cli", Vec::new()).missing_program(),
-            Some("`router-acp-test-absent-cli` is not installed on this machine".into())
-        );
-        assert!(transport("/nonexistent/agy", Vec::new()).missing_program().is_some());
-        // A directory or a non-executable file is not a program.
         let dir = tempfile::tempdir().unwrap();
         let plain = dir.path().join("agy");
-        std::fs::write(&plain, "").unwrap();
-        assert!(transport(plain.to_str().unwrap(), Vec::new()).missing_program().is_some());
-        assert!(transport(dir.path().to_str().unwrap(), Vec::new()).missing_program().is_some());
-        // The adapter's own PATH, when set, is the one searched.
         let only_dir = vec![("PATH".to_string(), dir.path().display().to_string())];
-        assert!(transport("sh", only_dir.clone()).missing_program().is_some());
+        assert!(
+            transport(plain.to_str().unwrap(), Vec::new())
+                .missing_program()
+                .is_some()
+        );
+        assert!(
+            transport("agy", only_dir.clone())
+                .missing_program()
+                .is_some()
+        );
+        // A directory or a non-executable file is not a program.
+        std::fs::write(&plain, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                transport(plain.to_str().unwrap(), Vec::new())
+                    .missing_program()
+                    .is_some()
+            );
+        }
+        assert!(
+            transport(dir.path().to_str().unwrap(), Vec::new())
+                .missing_program()
+                .is_some()
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755)).unwrap();
-            assert_eq!(transport("agy", only_dir).missing_program(), None);
         }
+        assert_eq!(
+            transport(plain.to_str().unwrap(), Vec::new()).missing_program(),
+            None
+        );
+        assert_eq!(transport("agy", only_dir).missing_program(), None);
+        // An adapter PATH containing no executable must not borrow another path.
+        let empty = tempfile::tempdir().unwrap();
+        let empty_path = vec![("PATH".to_string(), empty.path().display().to_string())];
+        assert!(transport("agy", empty_path).missing_program().is_some());
     }
 
     #[tokio::test]
