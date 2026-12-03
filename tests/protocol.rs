@@ -4683,12 +4683,19 @@ async fn native_quota_notices_cordon_the_account_and_continue_on_an_eligible_sea
                     .unwrap();
                 let prompt = continuation["text"].as_str().unwrap();
                 assert!(
-                    prompt.contains(&sid) && prompt.contains("lookup"),
+                    prompt.contains(&sid) && prompt.contains("transcript --state"),
                     "partial progress must be retained through the history lookup"
                 );
                 assert!(
-                    prompt.contains("Do not repeat completed actions"),
-                    "the original task must be framed as continuation"
+                    shared
+                        .state
+                        .lock()
+                        .unwrap()
+                        .log_for(&sid, 100)
+                        .iter()
+                        .any(|entry| entry.kind == "agent_response"
+                            && entry.summary == "Saved useful progress."),
+                    "the interrupted answer must remain available to the replacement"
                 );
             }
             prompt_text(&cx, &sid, "next task").await?;
