@@ -85,8 +85,11 @@ scripts/release-dev-workstation.sh
 
 The script builds the current commit, then creates the prerelease tag
 `dev-workstation-<full-git-sha>` in `zaneclaes/router-acp`. It uploads
-`router-acp-x86_64-unknown-linux-gnu.tar.gz` and its SHA-256 file. Re-running
-the script succeeds only when the existing release has the same checksum.
+`router-acp-x86_64-unknown-linux-gnu.tar.gz` and its SHA-256 file. The archive
+contains both `router-acp` and `router-resource-run` from that build; a missing
+companion stops publication. Re-running the script succeeds only when the
+existing release has the same checksum. Run `bash scripts/test-release-dev-workstation.sh`
+for the offline build-to-archive regression (no Rust compilation or publication).
 
 Copy the printed revision and checksum into Hickory's router pin files before
 updating Kory Code. Keep source builds for development and testing.

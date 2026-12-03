@@ -4,6 +4,7 @@ set -euo pipefail
 RELEASE_REPO="${DEV_WORKSTATION_RELEASE_REPO:-zaneclaes/router-acp}"
 TARGET="x86_64-unknown-linux-gnu"
 BINARY="router-acp"
+BINARIES=("$BINARY" "router-resource-run")
 
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
@@ -25,7 +26,7 @@ if [ "$(uname -s)" != Linux ] || [ "$(uname -m)" != x86_64 ]; then
   exit 1
 fi
 
-cargo build --locked --release --bin "$BINARY"
+cargo build --locked --release --bin "$BINARY" --bin router-resource-run
 "target/release/${BINARY}" --version
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/router-acp-release.XXXXXX")"
@@ -34,9 +35,11 @@ package_dir="${tmp}/package"
 asset="${BINARY}-${TARGET}.tar.gz"
 checksum="${asset}.sha256"
 mkdir -p "$package_dir"
-install -m 0755 "target/release/${BINARY}" "${package_dir}/${BINARY}"
+for binary in "${BINARIES[@]}"; do
+  install -m 0755 "target/release/${binary}" "${package_dir}/${binary}"
+done
 tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
-  -cf - -C "$package_dir" "$BINARY" | gzip -n >"${tmp}/${asset}"
+  -cf - -C "$package_dir" "${BINARIES[@]}" | gzip -n >"${tmp}/${asset}"
 (
   cd "$tmp"
   sha256sum "$asset" >"$checksum"
