@@ -344,7 +344,9 @@ fn shape(value: &Value) -> Value {
 fn populate(store: &StateStore, parent: &str) {
     let child = format!("{parent}::delegate-down");
     store.upsert(parent.into(), session(None, "primary", "Parent", DAY_START));
-    store.save_planner_run(parent, 0, &json!({"works": {
+    store.save_planner_run(parent, 0, &json!({
+      "status": "superseded", "superseded_by": "successor",
+      "owner": {"pid": 123, "started_at_ms": 456}, "works": {
         "selected": {"artifact": {"revision": "artifact-sha", "integration_requirements": {"deployed-read": "Read the deployed result"}}},
         "unselected": {"artifact": {"revision": "other-sha"}}
     }})).unwrap();
@@ -413,6 +415,14 @@ fn v1_shapes_match_for_legacy_and_sharded_sessions() {
         ],
     );
     assert_eq!(selected["data"]["session_id"], parent);
+    // Recovery consumers need custody from the same snapshot as the works.
+    // A historical run remains readable; its status must not become live authority.
+    assert_eq!(selected["data"]["run_status"], "superseded");
+    assert_eq!(
+        selected["data"]["owner"],
+        json!({"pid": 123, "started_at_ms": 456})
+    );
+    assert_eq!(selected["data"]["superseded_by"], "successor");
     assert_eq!(selected["data"]["run_revision"], 1);
     assert_eq!(
         selected["data"]["selected_works"]["selected"]["artifact"]["integration_requirements"]["deployed-read"],

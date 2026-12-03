@@ -3491,11 +3491,10 @@ async fn begin_work_once(
     }
     let mut instructions = run.policy.instructions(role);
     if role == PlannerRole::ImplementWork
-        && let Some((_, text)) = run
-            .receipts
-            .iter()
-            .rev()
-            .find(|(key, _)| key.starts_with("entrypoint:"))
+        && let Some(text) = run
+            .execution_input_id
+            .as_ref()
+            .and_then(|id| run.receipts.get(&format!("entrypoint:{id}")))
     {
         let skill: ResolvedSkill = serde_json::from_str(text).map_err(|e| e.to_string())?;
         let selected = &run.policy.roles[&role];

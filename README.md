@@ -85,8 +85,11 @@ scripts/release-dev-workstation.sh
 
 The script builds the current commit, then creates the prerelease tag
 `dev-workstation-<full-git-sha>` in `zaneclaes/router-acp`. It uploads
-`router-acp-x86_64-unknown-linux-gnu.tar.gz` and its SHA-256 file. Re-running
-the script succeeds only when the existing release has the same checksum.
+`router-acp-x86_64-unknown-linux-gnu.tar.gz` and its SHA-256 file. The archive
+contains both `router-acp` and `router-resource-run` from that build; a missing
+companion stops publication. Re-running the script succeeds only when the
+existing release has the same checksum. Run `bash scripts/test-release-dev-workstation.sh`
+for the offline build-to-archive regression (no Rust compilation or publication).
 
 Copy the printed revision and checksum into Hickory's router pin files before
 updating Kory Code. Keep source builds for development and testing.
@@ -152,7 +155,12 @@ swap and free space on the working, startup and temporary filesystems. Keep at
 least 8GiB memory headroom and 10GiB free disk; warning memory pressure, swap above
 8GiB, or tree footprint above physical RAM minus headroom stops the owned tree.
 macOS accounting includes compressed memory; Linux includes resident and swapped
-memory. Unknown telemetry fails closed. Available memory uses `memorystatus_get_level`,
+memory. Unknown telemetry fails closed. Tracked processes, retained group leaders and
+the launcher's identity are reread even when absent from a process listing; denied
+reads preserve the tracked tree for cleanup instead of reporting an exit. Unreadable
+unrelated processes do not block a sample. Footprint becomes zero only after confirmed
+disappearance or PID reuse; failed identity reads remain unavailable telemetry.
+Available memory uses `memorystatus_get_level`,
 the same percentage read by Apple's `memory_pressure`; the private sysctl alias is
 not required. Pressure, swap and all resource floors remain independently enforced.
 Failures identify the fixed read-only API or kernel metric and either
@@ -609,9 +617,24 @@ router-acp state-query --config ~/.config/router-acp/router.yaml v1 health
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 delegation-report
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 transcript --session rtr-…
 router-acp state-query --config ~/.config/router-acp/router.yaml v1 planner-works --session rtr-… --min-revision 42 --work work-a work-b
+router-acp state-query --config ~/.config/router-acp/router.yaml v1 parent-operations --session rtr-… --min-revision 42
 ```
 
+`planner-works` also returns `run_status`, `owner` and `superseded_by` from the
+same durable snapshot as the selected works. Recovery hosts must establish live
+custody before using these records to change worktrees; historical runs remain
+readable and do not authorize recovery.
+
 Every command prints one JSON object with `version: 1`, `command`, and `data`.
+`parent-operations` reads the current planner revision, release/observation identities and states, and
+parent tool receipts in one read-only snapshot. It includes calls updated since
+the saved continuation and older unfinished calls, with input/output event IDs
+and an integer process exit only when recorded. It excludes raw tool bodies and
+titles, historical checkpoint bodies and verbose audit evidence. Release summaries retain
+the latest checkpoint's exact `ci-build` number when present. Transport completion is not operation success; a background start may
+have returned while its work continues. At most 512 calls are returned, with
+explicit `complete` and `omitted` fields. A host can consume this installed CLI
+while an older native owner and all its children keep running.
 `session` includes metadata and title. `title` returns only a title.
 `delegates` accepts one or more parent ids and returns every child panel in one
 call. Each child includes its chronological log, parsed routing, token and
@@ -940,6 +963,11 @@ Some hosts run their own multi-agent workflow on top of the router: a parent on 
   long runs and model switches; it grants no new scope and never overrides later human
   restrictions or release gates. Agent-origin, missing, withdrawn and unadmitted command
   receipts cannot supply this context.
+
+  Implementation workers receive the repository entrypoint contract recorded for that
+  execution input. Receipt IDs are opaque: their alphabetical order never selects the
+  contract. An execution input without a recorded entrypoint uses its role instructions
+  without inheriting a historical invocation's contract.
 
   `send-input --session <id> --list` lists unresolved metadata. To withdraw an obsolete message, use `send-input --session <id> --cwd <checkout> --id <input-id> --delete --reason <reason>`; replace `--id … --delete` with `--drain` for all unresolved agent-origin inputs. Both preview by default; add `--apply` to write. Human-origin input requires `--include-human` explicitly, regardless of words in its text. Withdrawal retains the original input and a reason, closes its wake and queue entry, and is reported separately from acknowledgment. A live delivery must finish before withdrawal; this command never cancels a turn. Re-sending the same input id cannot reopen it.
 

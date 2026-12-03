@@ -409,6 +409,13 @@ enum StateQueryCommand {
 
 #[derive(Subcommand)]
 enum StateQueryV1 {
+    /// Current parent tool receipts beside the saved resume note, without touching the owner.
+    ParentOperations {
+        #[arg(long)]
+        session: String,
+        #[arg(long)]
+        min_revision: u64,
+    },
     /// Selected durable work records, without resuming or interrupting the owner.
     PlannerWorks {
         #[arg(long)]
@@ -1272,6 +1279,15 @@ async fn run() -> anyhow::Result<()> {
             let store =
                 router_acp::state::StateStore::open_readonly(&cfg.state_file, cfg.retention())?;
             let (command, data) = match query {
+                StateQueryV1::ParentOperations {
+                    session,
+                    min_revision,
+                } => (
+                    "parent_operations",
+                    store
+                        .parent_operations(&session, min_revision)
+                        .map_err(anyhow::Error::msg)?,
+                ),
                 StateQueryV1::PlannerWorks {
                     session,
                     min_revision,
@@ -1296,6 +1312,9 @@ async fn run() -> anyhow::Result<()> {
                         "planner_works",
                         serde_json::json!({
                             "session_id": session, "run_revision": revision, "selected_works": selected,
+                            "run_status": document.get("status"),
+                            "owner": document.get("owner"),
+                            "superseded_by": document.get("superseded_by"),
                         }),
                     )
                 }

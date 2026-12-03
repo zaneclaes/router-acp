@@ -227,11 +227,11 @@ async fn explicit_entrypoint_scope_survives_parent_and_worker_role_mappings() {
 
 #[tokio::test]
 async fn changed_entrypoint_content_is_not_hidden_by_a_same_path_role_snapshot() {
-    for mapping in ["parent", "worker"] {
+    for mapping in ["distinct", "parent", "worker"] {
         let f = fixture(|cfg| {
             if mapping == "parent" {
                 cfg.routers.planner.select_plan.skill = Some("implement".into());
-            } else {
+            } else if mapping == "worker" {
                 cfg.routers.planner.implement_work.skill = Some("implement".into());
             }
         });
@@ -239,7 +239,7 @@ async fn changed_entrypoint_content_is_not_hidden_by_a_same_path_role_snapshot()
         std::fs::create_dir_all(&directory).unwrap();
         let file = directory.join("SKILL.md");
         std::fs::write(&file, "Original workflow: inspect the assigned source.").unwrap();
-        let mut original = input_request(Some("a-original"), "/implement inspect", false);
+        let mut original = input_request(Some("z-original"), "/implement inspect", false);
         planner_workflow::user_command(&f.shared, SID, &mut original).unwrap();
         let policy = planner_workflow::load(&f.shared, SID)
             .unwrap()
@@ -253,7 +253,8 @@ async fn changed_entrypoint_content_is_not_hidden_by_a_same_path_role_snapshot()
             &f.repo,
             &["commit", "--quiet", "-m", "narrow repository workflow"],
         );
-        let mut request = input_request(Some("z-current"), "/implement local validation", false);
+        // Input identities are opaque; their lexical order is not admission order.
+        let mut request = input_request(Some("a-current"), "/implement local validation", false);
         planner_workflow::user_command(&f.shared, SID, &mut request).unwrap();
         let parent = request
             .prompt
@@ -297,6 +298,38 @@ async fn changed_entrypoint_content_is_not_hidden_by_a_same_path_role_snapshot()
             "current contract on worker: {mapping}"
         );
     }
+}
+
+#[tokio::test]
+async fn an_execution_without_an_entrypoint_does_not_inherit_an_older_contract() {
+    let f = fixture(|_| {});
+    let directory = f.repo.join(".agents/skills/implement");
+    std::fs::create_dir_all(&directory).unwrap();
+    let file = directory.join("SKILL.md");
+    let obsolete = "This invocation may only inspect the piano tutorial.";
+    std::fs::write(&file, obsolete).unwrap();
+    let mut original = input_request(Some("z-original"), "/implement inspect", false);
+    planner_workflow::user_command(&f.shared, SID, &mut original).unwrap();
+
+    std::fs::remove_file(file).unwrap();
+    let mut current = input_request(Some("a-current"), "/implement plans/one.md", false);
+    planner_workflow::user_command(&f.shared, SID, &mut current).unwrap();
+    planner_workflow::operate(
+        &f.shared,
+        SID,
+        None,
+        Operation::Admit {
+            key: "admit-one".into(),
+            work: work("work-one"),
+        },
+    )
+    .await
+    .unwrap();
+    let (_, _, _, worker) = planner_workflow::begin_work(&f.shared, SID, "work-one")
+        .await
+        .unwrap();
+    assert!(worker.contains("[router-acp planner role: implement-work]"));
+    assert!(!worker.contains(obsolete));
 }
 
 #[tokio::test]
