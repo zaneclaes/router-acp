@@ -4626,6 +4626,167 @@ async fn disclosure_explains_why_the_model_was_chosen() {
     .await;
 }
 
+const NATIVE_QUOTA_NOTICE: &str = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 113h42m44s.\n\n";
+
+#[tokio::test]
+async fn native_quota_notices_cordon_the_account_and_continue_on_an_eligible_seat() {
+    for wire in [
+        "MOCK_STREAM_UNTIL_CANCEL",
+        "MOCK_REPLY_TEXT",
+        "MOCK_FAIL_PROMPT_MSG",
+    ] {
+        let state = temp_state_file("native-quota");
+        let log = temp_log("native-quota");
+        let yaml = format!(
+            "state_file: {}\ndelegation: {{ enabled: false }}\nauto_upgrade: {{ enabled: false }}\nagents:\n{}{}",
+            state.display(),
+            agent_yaml(
+                "a",
+                &[("sonnet", 2), ("opus", 3)],
+                &[
+                    (wire, NATIVE_QUOTA_NOTICE),
+                    ("MOCK_LOG", &log.display().to_string())
+                ]
+            ),
+            agent_yaml(
+                "b",
+                &[("sonnet", 2)],
+                &[("MOCK_LOG", &log.display().to_string())]
+            ),
+        );
+        run_test_shared(yaml, async |cx, observed, shared| {
+            init(&cx).await?;
+            let sid = new_session(&cx).await?.session_id.0.to_string();
+            let result = tokio::time::timeout(
+                Duration::from_secs(20),
+                prompt_text(
+                    &cx,
+                    &sid,
+                    "[router: candidate=a/sonnet]\nTEXT:Saved useful progress.\ncontinue the task",
+                ),
+            )
+            .await
+            .expect("quota recovery must settle the adapter prompt")?;
+            assert_eq!(result.stop_reason, StopReason::EndTurn);
+            assert_eq!(pinned(&shared, &sid), CandidateId::new("b", "sonnet"));
+            assert!(shared.headroom.lock().unwrap().cordon_active("a").is_some());
+            let text = agent_text(&observed, &sid);
+            assert!(
+                !text.contains("Individual quota reached"),
+                "a quota warning is not useful answer text"
+            );
+            if wire != "MOCK_FAIL_PROMPT_MSG" {
+                let events = read_log(&log);
+                let continuation = events
+                    .iter()
+                    .find(|e| e["event"] == "prompt" && e["agent"] == "b")
+                    .unwrap();
+                let prompt = continuation["text"].as_str().unwrap();
+                assert!(
+                    prompt.contains(&sid) && prompt.contains("lookup"),
+                    "partial progress must be retained through the history lookup"
+                );
+                assert!(
+                    prompt.contains("Do not repeat completed actions"),
+                    "the original task must be framed as continuation"
+                );
+            }
+            prompt_text(&cx, &sid, "next task").await?;
+            let events = read_log(&log);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e["event"] == "prompt" && e["agent"] == "a")
+                    .count(),
+                1,
+                "never retry the exhausted account or its sibling model"
+            );
+            Ok(())
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn native_quota_wait_preserves_exclusions_and_resumes_on_availability() {
+    let state = temp_state_file("native-quota-wait");
+    let log = temp_log("native-quota-wait");
+    let yaml = format!(
+        "state_file: {}\ndelegation: {{ enabled: false }}\nauto_upgrade: {{ enabled: false }}\nagents:\n{}{}{}",
+        state.display(),
+        agent_yaml(
+            "a",
+            &[("sonnet", 2)],
+            &[
+                ("MOCK_STREAM_UNTIL_CANCEL", NATIVE_QUOTA_NOTICE),
+                ("MOCK_LOG", &log.display().to_string())
+            ]
+        ),
+        agent_yaml(
+            "b",
+            &[("sonnet", 2)],
+            &[("MOCK_LOG", &log.display().to_string())]
+        ),
+        agent_yaml(
+            "excluded",
+            &[("opus", 3)],
+            &[("MOCK_LOG", &log.display().to_string())]
+        ),
+    );
+    run_test_shared(yaml, async |cx, observed, shared| {
+        init(&cx).await?;
+        let sid = new_session(&cx).await?.session_id.0.to_string();
+        shared
+            .headroom
+            .lock()
+            .unwrap()
+            .set_usage_cordons([(CandidateId::new("b", "sonnet"), far_cordon())].into());
+        let turn = prompt_text(
+            &cx,
+            &sid,
+            "[router: candidate=a/sonnet, exclude=excluded/*]\ncontinue",
+        );
+        tokio::pin!(turn);
+        tokio::select! {
+            early = &mut turn => panic!("quota wait ended without availability: {early:?}"),
+            _ = until("quota wait published", || shared.pause.is_held(&sid)) => {}
+        }
+        assert_eq!(
+            paused_labels(&observed, &sid).last(),
+            Some(&Some("usage cap".into()))
+        );
+        shared
+            .headroom
+            .lock()
+            .unwrap()
+            .set_usage_cordons(Default::default());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(20), turn)
+                .await
+                .expect("new availability resumes retained work")?
+                .stop_reason,
+            StopReason::EndTurn
+        );
+        assert_eq!(pinned(&shared, &sid), CandidateId::new("b", "sonnet"));
+        let events = read_log(&log);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["event"] == "prompt" && e["agent"] == "a")
+                .count(),
+            1
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["event"] == "prompt" && e["agent"] == "excluded")
+        );
+        assert!(!shared.pause.is_held(&sid));
+        Ok(())
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn rate_limit_with_reset_time_cordons_agent_and_fails_over() {
     let state = temp_state_file("ratelimit");
