@@ -167,7 +167,13 @@ Failures identify the fixed read-only API or kernel metric and either
 `category=syscall` with its numeric errno or
 `category=size-mismatch` with expected and returned byte counts. The watchdog
 preserves those details both before launch and during sampling. Diagnostics contain
-resource counters, never command arguments or credentials. Source/worktrees are
+resource counters, never command arguments or credentials. Process identity,
+footprint, process enumeration, control and disk failures also identify a fixed
+`phase`, native `operation`, process `role`, error category and numeric errno
+when available. Required identities distinguish the launcher, owner/root,
+tracked descendants and retained group leaders; footprint diagnostics distinguish
+counter reads from identity rechecks. Custom error messages are excluded.
+Source/worktrees are
 never deleted.
 An ancestry chain of 32 processes also stops the tree before a recursive launcher
 can exhaust the host. This backstop covers legacy tools without their own call guard.
