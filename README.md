@@ -173,6 +173,9 @@ footprint, process enumeration, control and disk failures also identify a fixed
 when available. Required identities distinguish the launcher, owner/root,
 tracked descendants and retained group leaders; footprint diagnostics distinguish
 counter reads from identity rechecks. Custom error messages are excluded.
+On macOS, a denied identity read also retains its PID and byte count, plus numeric
+status, flags and user IDs from a diagnostic short BSD read when available. That
+second read never substitutes for the required birth identity or changes enforcement.
 Source/worktrees are
 never deleted.
 An ancestry chain of 32 processes also stops the tree before a recursive launcher

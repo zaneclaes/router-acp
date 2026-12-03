@@ -25,15 +25,44 @@ fn observation_error(
     role: &'static str,
     error: io::Error,
 ) -> io::Error {
+    let identity = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<IdentityReadFailure>());
+    let errno = identity.map_or_else(|| error.raw_os_error(), |failure| failure.errno);
+    let detail = identity.map_or_else(String::new, |failure| format!(" {failure}"));
     io::Error::new(
         error.kind(),
         format!(
-            "phase={phase} operation={operation} role={role} category={:?} errno={:?}",
+            "phase={phase} operation={operation} role={role} category={:?} errno={errno:?}{detail}",
             error.kind(),
-            error.raw_os_error()
         ),
     )
 }
+
+// Numeric kernel evidence only. A follow-up short BSD read diagnoses a refusal;
+// it never substitutes for the birth identity or authorizes retiring ownership.
+#[derive(Debug)]
+struct IdentityReadFailure {
+    pid: i32,
+    returned: i32,
+    errno: Option<i32>,
+    short_returned: i32,
+    short_errno: Option<i32>,
+    // status, flags, effective uid, real uid; no name, path or command arguments.
+    short: Option<(u32, u32, u32, u32)>,
+}
+
+impl std::fmt::Display for IdentityReadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "pid={} identity_bytes={} short_bytes={} short_errno={:?} short_status_flags_uid_ruid={:?}",
+            self.pid, self.returned, self.short_returned, self.short_errno, self.short
+        )
+    }
+}
+
+impl std::error::Error for IdentityReadFailure {}
 
 type RequiredProcess = (i32, &'static str);
 
@@ -672,7 +701,7 @@ mod native {
     pub fn process(pid: i32) -> io::Result<Process> {
         let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
         let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-        if unsafe {
+        let returned = unsafe {
             libc::proc_pidinfo(
                 pid,
                 libc::PROC_PIDTBSDINFO,
@@ -680,9 +709,52 @@ mod native {
                 info.as_mut_ptr().cast(),
                 size,
             )
-        } != size
-        {
-            return Err(io::Error::last_os_error());
+        };
+        if returned != size {
+            // libproc reports a syscall failure with zero. A positive short read
+            // is malformed data, not whatever errno an earlier syscall left.
+            let error = if returned <= 0 {
+                io::Error::last_os_error()
+            } else {
+                io::Error::from(io::ErrorKind::InvalidData)
+            };
+            if disappeared(&error) {
+                return Err(error);
+            }
+            let mut short = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::uninit();
+            let short_size = std::mem::size_of::<libc::proc_bsdshortinfo>() as i32;
+            let short_returned = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDT_SHORTBSDINFO,
+                    0,
+                    short.as_mut_ptr().cast(),
+                    short_size,
+                )
+            };
+            let short_errno = (short_returned <= 0)
+                .then(|| io::Error::last_os_error().raw_os_error())
+                .flatten();
+            let short = (short_returned == short_size).then(|| {
+                let short = unsafe { short.assume_init() };
+                (
+                    short.pbsi_status,
+                    short.pbsi_flags,
+                    short.pbsi_uid,
+                    short.pbsi_ruid,
+                )
+            });
+            return Err(io::Error::new(
+                error.kind(),
+                IdentityReadFailure {
+                    pid,
+                    returned,
+                    errno: error.raw_os_error(),
+                    short_returned,
+                    short_errno,
+                    short,
+                },
+            ));
         }
         let p = unsafe { info.assume_init() };
         if p.pbi_status == 5 {
@@ -918,6 +990,36 @@ mod native {
                     assert!(receipt.contains("role=tracked"));
                     assert!(receipt.contains(&format!("errno=Some({})", libc::EPERM)));
                 }
+            }
+        }
+
+        #[test]
+        fn identity_diagnostics_cannot_turn_a_denied_birth_read_into_an_exit() {
+            let expected = Process {
+                pid: 10,
+                parent: 1,
+                group: 10,
+                birth: 100,
+            };
+            for short in [None, Some((5, 4, 0, 501))] {
+                let denied = io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    IdentityReadFailure {
+                        pid: expected.pid,
+                        returned: 0,
+                        errno: Some(libc::EPERM),
+                        short_returned: if short.is_some() { 64 } else { 0 },
+                        short_errno: short.is_none().then_some(libc::ESRCH),
+                        short,
+                    },
+                );
+                let failure =
+                    verified_footprint(&expected, "tracked", Ok(GIB), Err(denied)).unwrap_err();
+                assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
+                let receipt = failure.to_string();
+                assert!(receipt.contains("pid=10"));
+                assert!(receipt.contains(&format!("errno=Some({})", libc::EPERM)));
+                assert!(receipt.contains(&format!("short_status_flags_uid_ruid={short:?}")));
             }
         }
 
